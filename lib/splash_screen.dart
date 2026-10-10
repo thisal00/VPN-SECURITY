@@ -81,15 +81,17 @@ class _SplashScreenState extends State<SplashScreen> {
                     ),
                   ],
                 ),
-                child: const Icon(
-                  CupertinoIcons.shield_fill,
-                  size: 60,
-                  color: Color(0xFF00D4FF),
+                child: Padding(
+                  padding: const EdgeInsets.all(20.0),
+                  child: Image.asset(
+                    'assets/img/logo.png',
+                    fit: BoxFit.contain,
+                  ),
                 ),
               ).animate().scale(duration: 800.ms, curve: Curves.easeOutBack).fadeIn(),
               const SizedBox(height: 24),
               const Text(
-                'WARP SHIELD',
+                'SECURE+ CYBER SHIELD',
                 style: TextStyle(
                   color: Colors.white,
                   fontSize: 24,

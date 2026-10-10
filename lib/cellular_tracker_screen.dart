@@ -206,7 +206,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
               stops: const [0.0, 0.5, 1.0],
             ),
           ),
-        ).animate(onPlay: (c) => c.repeat()).rotation(duration: 3.seconds),
+        ).animate(onPlay: (c) => c.repeat()).rotate(duration: 3.seconds),
         // Tower dot
         Positioned(
           top: 40, right: 60,

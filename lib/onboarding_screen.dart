@@ -70,7 +70,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                     children: [
                       _buildPage(
                         icon: CupertinoIcons.shield_fill,
-                        title: 'WARP Shield\nPremium VPN',
+                        title: 'Secure+ Cyber Shield\nPremium VPN',
                         description: 'Ultra-fast, secure, and private internet access powered by Cloudflare\'s global edge network.',
                         color: const Color(0xFF00D4FF),
                       ),
@@ -198,7 +198,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 ),
                 SizedBox(height: 10),
                 Text(
-                  'WARP Shield uses Android\'s VpnService to create a secure, encrypted tunnel for your internet traffic. This prevents ISPs and hackers from monitoring your activity.\n\nWe do not log your traffic or sell your data. By continuing, you agree to our Privacy Policy.',
+                  'Secure+ Cyber Shield uses Android\'s VpnService to create a secure, encrypted tunnel for your internet traffic. This prevents ISPs and hackers from monitoring your activity.\n\nWe do not log your traffic or sell your data. By continuing, you agree to our Privacy Policy.',
                   style: TextStyle(fontSize: 12, color: Colors.white70, height: 1.5),
                 ),
               ],

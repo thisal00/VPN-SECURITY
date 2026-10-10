@@ -33,7 +33,7 @@ class WarpShieldApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'WARP Shield',
+      title: 'Secure+ Cyber Shield',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
         scaffoldBackgroundColor: const Color(0xFF070B14),
@@ -468,7 +468,7 @@ class _MainSuperAppShellState extends State<MainSuperAppShell> with TickerProvid
           const Icon(CupertinoIcons.lock_shield_fill, color: Color(0xFF00D4FF), size: 28),
           const Column(
             children: [
-              Text('WARP SHIELD', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 0.5)),
+              Text('SECURE+ CYBER SHIELD', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 0.5)),
               Text('PREMIUM VPN', style: TextStyle(color: Colors.white54, fontSize: 10, letterSpacing: 1.5)),
             ],
           ),

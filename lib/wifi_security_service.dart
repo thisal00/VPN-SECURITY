@@ -79,7 +79,7 @@ class WifiSecurityService {
         threatLevel: ThreatLevel.secure,
         issues: [
           "ISP Level Deep Packet Inspection (DPI) active",
-          "ISP logs DNS lookups unless WARP Shield is active",
+          "ISP logs DNS lookups unless Secure+ Cyber Shield is active",
         ],
       );
     }
