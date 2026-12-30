@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:warp_vpn_app/cellular_tracker_screen.dart';
 import 'package:warp_vpn_app/onboarding_screen.dart';
 import 'package:warp_vpn_app/security_logs_screen.dart';
 import 'package:warp_vpn_app/spy_camera_detector.dart';
@@ -118,11 +119,23 @@ void main() {
       expect(find.textContaining('Handshake verified'), findsOneWidget);
     });
 
-    testWidgets('SpyCameraDetector renders initial radar prompt', (tester) async {
+    testWidgets('SpyCameraDetector renders 3-mode radar UI', (tester) async {
       await tester.pumpWidget(const MaterialApp(home: SpyCameraDetector()));
       await tester.pumpAndSettle();
-      expect(find.text('Spy Cam Detector'), findsOneWidget);
+      expect(find.text('Spy Cam Radar'), findsOneWidget);
+      expect(find.text('RF & LAN'), findsOneWidget);
+      expect(find.text('EMF Sensor'), findsOneWidget);
+      expect(find.text('Signal Track'), findsOneWidget);
       expect(find.text('TAP RADAR TO SCAN'), findsOneWidget);
+    });
+
+    test('RealCellTower computes Timing Advance and path-loss distance', () {
+      final taTower = RealCellTower(radioType: 'LTE', isRegistered: true, timingAdvance: 4, dbm: -80);
+      expect(taTower.timingAdvanceMeters, closeTo(312.48, 0.5));
+
+      final rssiTower = RealCellTower(radioType: 'LTE', isRegistered: true, dbm: -85);
+      expect(rssiTower.estimatedSignalRadiusMeters, greaterThan(150));
+      expect(rssiTower.estimatedSignalRadiusMeters, lessThan(1500));
     });
 
     testWidgets('OnboardingScreen renders welcome slide and navigation', (tester) async {

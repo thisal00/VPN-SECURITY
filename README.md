@@ -27,9 +27,9 @@
 **Secure+ Cyber Shield** combines a Cloudflare WARP WireGuard/AmneziaWG VPN tunnel with on-device RF, Wi-Fi, LAN, and egress diagnostics—built with Flutter, native Android Kotlin (`TelephonyManager`, `WifiManager`, `VpnService`), and hardware-backed key storage.
 
 - **Handshake-Verified VPN**: Generates Curve25519 keys on-device, registers only the public key with Cloudflare WARP, verifies an actual WireGuard handshake (`latestHandshakeEpochMillis > 0`), and fails over across multiple UDP ports (`2408`, `500`, `1701`, `4500`, `894`).
-- **Real Cell Tower Radar**: Queries Android `TelephonyManager` for serving and neighboring cells (`CID`, `TAC`, `PCI`, `ARFCN`, `RSRP`, `RSRQ`, `SINR`, `Timing Advance`) and resolves real tower coordinates via **BeaconDB** and **OpenCellDB**.
+- **Real Cell Tower Radar**: Queries Android `TelephonyManager` for serving and neighboring cells (`CID`, `TAC`, `PCI`, `ARFCN`, `RSRP`, `RSRQ`, `SINR`, `Timing Advance`), resolves tower coordinates via **BeaconDB** (including multi-tower trilateration) and **OpenCellDB**, draws Timing Advance / path-loss signal rings, and rotates a live hardware-sensor compass toward the tower.
 - **In-App Wi-Fi Audit & Connect**: Audits active Wi-Fi encryption (WPA3/WPA2/WEP/Open), DNS integrity, Evil Twin APs, and `1.1.1.1` TLS certificates—and lets you join nearby Wi-Fi networks directly from inside the app.
-- **Covert Camera Scanner**: Scans nearby Wi-Fi camera SSIDs / vendor MAC OUIs and probes private `/24` LAN subnets for open RTSP (`554`) and IP camera ports (`8000`, `37777`, `8080`).
+- **4-Layer Spy Cam Radar**: Scans nearby Wi-Fi camera SSIDs / 24+ vendor MAC OUIs, broadcasts **ONVIF WS-Discovery (`3702`) & SSDP (`1900`)** probes, scans `/24` LAN subnets for RTSP/IP-camera ports (`554`, `8554`, `8000`, `37777`, `8080`, `1935`), streams live **hardware EMF magnetometer (`µT`)** anomalies, and tracks signal RSSI proximity.
 - **HTTPS Egress & WARP Verification**: Confirms `warp=on` directly with Cloudflare Trace (`https://1.1.1.1/cdn-cgi/trace`) alongside ISP, ASN, edge datacenter (`colo`), and TLS round-trip latency.
 
 ---
@@ -109,5 +109,5 @@ flutter install --release
 ## Verification
 
 - `flutter analyze` — 0 issues across the entire workspace
-- `flutter test` — 12/12 unit & widget tests passing
+- `flutter test` — 13/13 unit & widget tests passing
 - `flutter build apk --release` — release APK compiled (`build/app/outputs/flutter-apk/app-release.apk`)

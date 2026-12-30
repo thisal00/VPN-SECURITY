@@ -8,6 +8,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiConfiguration
@@ -27,27 +31,38 @@ import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
+import kotlin.math.sqrt
 
 /**
  * Native bridge for:
  *  - cross-app hardening (FLAG_SECURE screen privacy, tapjacking protection, sensitive clipboard)
+ *  - real hardware sensors (magnetometer EMF µT, compass heading degrees, ambient lux)
  *  - real cell tower / radio telemetry from TelephonyManager
  *  - detailed current Wi-Fi radio info (RSSI, link speed, frequency)
  *  - joining a Wi-Fi network from inside the app
- *  - deep links to system VPN / Wi-Fi / location settings
  */
 class MainActivity : FlutterActivity() {
 
     private val channelName = "com.warpshield.vpn/native"
+    private val sensorEventChannelName = "com.warpshield.vpn/sensors"
     private val prefsName = "warp_shield_native_sec"
     private val keyScreenSecure = "flag_secure_enabled"
     private val reqAddWifi = 7712
     private var pendingWifiResult: MethodChannel.Result? = null
     private val main = Handler(Looper.getMainLooper())
     private var clearClipboardRunnable: Runnable? = null
+
+    private var sensorManager: SensorManager? = null
+    private var sensorSink: EventChannel.EventSink? = null
+    private var sensorListener: SensorEventListener? = null
+    private var lastMagUt: Double? = null
+    private var lastHeadingDeg: Double? = null
+    private var lastLightLux: Double? = null
+    private var lastSensorEmitMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,6 +73,11 @@ class MainActivity : FlutterActivity() {
         super.onResume()
         applyTapjackingProtection()
         applyScreenSecurity(isScreenSecurityEnabled())
+    }
+
+    override fun onPause() {
+        super.onPause()
+        unregisterSensors()
     }
 
     private fun isScreenSecurityEnabled(): Boolean {
@@ -91,6 +111,79 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
             .setMethodCallHandler { call, result -> handle(call, result) }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, sensorEventChannelName)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    sensorSink = events
+                    registerSensors()
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    sensorSink = null
+                    unregisterSensors()
+                }
+            })
+    }
+
+    private fun registerSensors() {
+        if (sensorListener != null) return
+        val sm = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        sensorManager = sm
+        val mag = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
+        val rot = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
+        val light = sm.getDefaultSensor(Sensor.TYPE_LIGHT)
+
+        val listener = object : SensorEventListener {
+            private val rotMatrix = FloatArray(9)
+            private val orientation = FloatArray(3)
+
+            override fun onSensorChanged(event: SensorEvent) {
+                when (event.sensor.type) {
+                    Sensor.TYPE_MAGNETIC_FIELD -> {
+                        val x = event.values[0].toDouble()
+                        val y = event.values[1].toDouble()
+                        val z = event.values[2].toDouble()
+                        lastMagUt = sqrt(x * x + y * y + z * z)
+                    }
+                    Sensor.TYPE_ROTATION_VECTOR -> {
+                        SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
+                        SensorManager.getOrientation(rotMatrix, orientation)
+                        val deg = Math.toDegrees(orientation[0].toDouble())
+                        lastHeadingDeg = (deg + 360.0) % 360.0
+                    }
+                    Sensor.TYPE_LIGHT -> {
+                        lastLightLux = event.values[0].toDouble()
+                    }
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastSensorEmitMs >= 100L) {
+                    lastSensorEmitMs = now
+                    sensorSink?.success(
+                        mapOf(
+                            "magUt" to lastMagUt,
+                            "heading" to lastHeadingDeg,
+                            "lux" to lastLightLux,
+                            "hasMag" to (mag != null),
+                            "hasCompass" to (rot != null)
+                        )
+                    )
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+        }
+
+        sensorListener = listener
+        mag?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_UI) }
+        rot?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_UI) }
+        light?.let { sm.registerListener(listener, it, SensorManager.SENSOR_DELAY_NORMAL) }
+    }
+
+    private fun unregisterSensors() {
+        val l = sensorListener ?: return
+        sensorManager?.unregisterListener(l)
+        sensorListener = null
     }
 
     private fun handle(call: MethodCall, result: MethodChannel.Result) {
@@ -134,7 +227,7 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         } catch (_: Throwable) {
-            result.error("native_error", "Native security operation failed", null)
+            result.error("native_error", "Native operation failed", null)
         }
     }
 
@@ -148,7 +241,6 @@ class MainActivity : FlutterActivity() {
         }
         cm.setPrimaryClip(clip)
 
-        // Auto-clear sensitive clipboard data after 60s to prevent cross-app snooping
         clearClipboardRunnable?.let { main.removeCallbacks(it) }
         val r = Runnable {
             try {

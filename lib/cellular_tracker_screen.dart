@@ -69,17 +69,15 @@ class RealCellTower {
   });
 
   String get cacheKey => '$radioType:${mcc ?? ''}:${mnc ?? ''}:${tac ?? ''}:${cid ?? ''}';
-
   bool get hasCoordinates => latitude != null && longitude != null;
-
   bool get canLookup =>
       cid != null && cid! > 0 && tac != null && tac! > 0 && (mcc ?? '').isNotEmpty && (mnc ?? '').isNotEmpty;
 
   String get displayName {
     final tech = switch (radioType) {
-      'NR' => '5G NR gNodeB',
-      'LTE' => '4G LTE eNodeB',
-      'WCDMA' => '3G NodeB',
+      'NR' => '5G NR Tower',
+      'LTE' => '4G LTE Tower',
+      'WCDMA' => '3G Tower',
       'GSM' => '2G BTS',
       _ => 'Cell Tower',
     };
@@ -89,16 +87,27 @@ class RealCellTower {
   String get bandLabel {
     if (bands.isNotEmpty) {
       final b = bands.map((e) => radioType == 'NR' ? 'n$e' : 'B$e').join(', ');
-      return arfcn != null ? '$b (ARFCN $arfcn)' : b;
+      return arfcn != null ? '$b (CH $arfcn)' : b;
     }
-    if (arfcn != null) return 'ARFCN $arfcn';
+    if (arfcn != null) return 'CH $arfcn';
     return radioType;
   }
 
-  /// LTE Timing Advance is ~78.12m per step (3GPP) or ~554m depending on Android unit;
-  /// Android CellSignalStrengthLte.getTimingAdvance() returns TA index (1 TA ≈ 78m).
-  double? get timingAdvanceMeters =>
-      timingAdvance != null && timingAdvance! >= 0 ? (timingAdvance! * 78.12).clamp(78.0, 50000.0) : null;
+  double? get timingAdvanceMeters {
+    if (timingAdvance == null || timingAdvance! < 0) return null;
+    final step = radioType == 'GSM' ? 554.0 : 78.12;
+    return (timingAdvance! * step).clamp(78.0, 50000.0);
+  }
+
+  /// Urban RF path-loss radius estimate from measured dBm when TA is unavailable.
+  double? get estimatedSignalRadiusMeters {
+    if (timingAdvanceMeters != null) return timingAdvanceMeters;
+    final d = dbm;
+    if (d == null || d >= 0) return null;
+    // Approximate urban macro-cell distance curve: -65 dBm ≈ 140m, -85 dBm ≈ 500m, -105 dBm ≈ 1800m
+    final exp = ((-d - 58).clamp(4, 65)) / 18.0;
+    return (110.0 * pow(2.1, exp)).clamp(120.0, 6000.0);
+  }
 }
 
 class _CachedTowerGeo {
@@ -109,6 +118,32 @@ class _CachedTowerGeo {
   const _CachedTowerGeo({this.lat, this.lon, this.range, this.provider});
 }
 
+class _RfSnapshot {
+  final String operatorName;
+  final String simOperatorName;
+  final String networkType;
+  final String countryIso;
+  final String? mccMnc;
+  final int? primaryDbm;
+  final int? primaryLevel;
+  final List<RealCellTower> cells;
+  final RealCellTower? selectedTower;
+  final List<FlSpot> history;
+
+  const _RfSnapshot({
+    this.operatorName = 'Detecting Carrier…',
+    this.simOperatorName = '',
+    this.networkType = 'Unknown',
+    this.countryIso = '',
+    this.mccMnc,
+    this.primaryDbm,
+    this.primaryLevel,
+    this.cells = const [],
+    this.selectedTower,
+    this.history = const [],
+  });
+}
+
 class CellularTrackerScreen extends StatefulWidget {
   const CellularTrackerScreen({super.key});
 
@@ -116,11 +151,12 @@ class CellularTrackerScreen extends StatefulWidget {
   State<CellularTrackerScreen> createState() => _CellularTrackerScreenState();
 }
 
-class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
+class _CellularTrackerScreenState extends State<CellularTrackerScreen> with TickerProviderStateMixin {
   static const _native = MethodChannel('com.warpshield.vpn/native');
+  static const _sensorStream = EventChannel('com.warpshield.vpn/sensors');
   static final Map<String, _CachedTowerGeo> _geoCache = {};
 
-  int _selectedTab = 0; // 0: Map, 1: Telemetry, 2: Azimuth, 3: Towers
+  int _selectedTab = 0; // 0: Map, 1: Telemetry, 2: Compass, 3: Towers
 
   bool _isLoading = true;
   bool _isLocating = false;
@@ -136,30 +172,28 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
   // Ping
   bool _isPinging = false;
   int? _lastPingMs;
-  String _pingStatus = 'Tap Ping Test to measure cellular/edge round-trip latency';
+  String _pingStatus = 'Tap Ping Test to check cellular/edge latency';
 
-  // Map & GPS
+  // Map & smooth animation (isolated from 3s telemetry rebuilds!)
   lat_lng.LatLng? _userLocation;
   double? _gpsAccuracy;
+  lat_lng.LatLng? _trilateratedCenter;
+  double? _trilateratedAccuracy;
   final MapController _mapController = MapController();
-  int _mapTileStyle = 0; // 0: Dark, 1: OSM, 2: Clean Light
+  int _mapTileStyle = 0;
+  AnimationController? _mapAnim;
 
-  // Real Modem Telemetry
-  String _operatorName = 'Detecting Carrier…';
-  String _simOperatorName = '';
-  String _networkType = 'Unknown';
-  String _countryIso = '';
-  String _connectionMedium = 'Checking…';
-  String? _mccMnc;
-  int? _primaryDbm;
-  int? _primaryLevel;
-
-  List<RealCellTower> _cells = [];
-  RealCellTower? _selectedTower;
-
-  final List<FlSpot> _signalHistory = [];
+  // Live RF state pushed via ValueNotifier so FlutterMap stays 60fps smooth
+  final ValueNotifier<_RfSnapshot> _rf = ValueNotifier(const _RfSnapshot());
+  final List<FlSpot> _historyBuf = [];
   int _sampleIdx = 0;
+  String _connectionMedium = 'Checking…';
   Timer? _pollTimer;
+
+  // Compass heading from native rotation vector
+  StreamSubscription<dynamic>? _compassSub;
+  final ValueNotifier<double?> _phoneHeading = ValueNotifier(null);
+  bool _alignedHapticSent = false;
 
   @override
   void initState() {
@@ -171,7 +205,60 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _compassSub?.cancel();
+    _mapAnim?.dispose();
+    _rf.dispose();
+    _phoneHeading.dispose();
     super.dispose();
+  }
+
+  void _setTab(int i) {
+    HapticFeedback.selectionClick();
+    setState(() => _selectedTab = i);
+    if (i == 2) {
+      _startCompass();
+    } else {
+      _compassSub?.cancel();
+      _compassSub = null;
+    }
+  }
+
+  void _startCompass() {
+    if (_compassSub != null) return;
+    _compassSub = _sensorStream.receiveBroadcastStream().listen((event) {
+      if (event is Map) {
+        final h = (event['heading'] as num?)?.toDouble();
+        if (h != null) _phoneHeading.value = h;
+      }
+    }, onError: (_) {});
+  }
+
+  void _animatedMapMove(lat_lng.LatLng dest, double zoom) {
+    _mapAnim?.dispose();
+    final startLat = _mapController.camera.center.latitude;
+    final startLon = _mapController.camera.center.longitude;
+    final startZoom = _mapController.camera.zoom;
+
+    final ctrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 520));
+    _mapAnim = ctrl;
+    final curve = CurvedAnimation(parent: ctrl, curve: Curves.easeOutCubic);
+    ctrl.addListener(() {
+      final t = curve.value;
+      _mapController.move(
+        lat_lng.LatLng(
+          startLat + (dest.latitude - startLat) * t,
+          startLon + (dest.longitude - startLon) * t,
+        ),
+        startZoom + (zoom - startZoom) * t,
+      );
+    });
+    ctrl.addStatusListener((s) {
+      if (s == AnimationStatus.completed) {
+        ctrl.dispose();
+        if (_mapAnim == ctrl) _mapAnim = null;
+      }
+    });
+    ctrl.forward();
   }
 
   Future<void> _initAll() async {
@@ -187,13 +274,9 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
 
   Future<void> _requestPermissions() async {
     var loc = await Permission.locationWhenInUse.status;
-    if (!loc.isGranted) {
-      loc = await Permission.locationWhenInUse.request();
-    }
+    if (!loc.isGranted) loc = await Permission.locationWhenInUse.request();
     var phone = await Permission.phone.status;
-    if (!phone.isGranted) {
-      phone = await Permission.phone.request();
-    }
+    if (!phone.isGranted) phone = await Permission.phone.request();
     if (mounted) {
       setState(() {
         _locationPermissionDenied = !loc.isGranted;
@@ -220,7 +303,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
     } catch (_) {}
   }
 
-  Future<void> _determineUserPosition() async {
+  Future<void> _determineUserPosition({bool animateTo = false}) async {
     if (mounted) setState(() => _isLocating = true);
     try {
       final enabled = await Geolocator.isLocationServiceEnabled();
@@ -236,7 +319,6 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
         return;
       }
 
-      // Fast last-known first, then accurate fix
       final last = await Geolocator.getLastKnownPosition();
       if (last != null && mounted && _userLocation == null) {
         setState(() {
@@ -252,16 +334,16 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
         ),
       );
       if (!mounted) return;
+      final next = lat_lng.LatLng(pos.latitude, pos.longitude);
       setState(() {
-        _userLocation = lat_lng.LatLng(pos.latitude, pos.longitude);
+        _userLocation = next;
         _gpsAccuracy = pos.accuracy;
         _locationPermissionDenied = false;
       });
-      try {
-        _mapController.move(_userLocation!, _mapController.camera.zoom);
-      } catch (_) {}
+      if (animateTo) {
+        _animatedMapMove(next, 15.6);
+      }
     } catch (_) {
-      // keep last known if any
     } finally {
       if (mounted) setState(() => _isLocating = false);
     }
@@ -304,7 +386,6 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
           asu: (item['asu'] as num?)?.toInt(),
           level: (item['level'] as num?)?.toInt() ?? 0,
         );
-        // Apply cached geo if already looked up
         final cached = _geoCache[tower.cacheKey];
         if (cached != null && cached.lat != null && cached.lon != null) {
           tower.latitude = cached.lat;
@@ -316,7 +397,6 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
         parsed.add(tower);
       }
 
-      // Serving cell(s) first, then strongest signal
       parsed.sort((a, b) {
         if (a.isRegistered != b.isRegistered) return a.isRegistered ? -1 : 1;
         return (b.dbm ?? -150).compareTo(a.dbm ?? -150);
@@ -325,32 +405,29 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
       final serving = parsed.where((c) => c.isRegistered).firstOrNull ?? parsed.firstOrNull;
       final measuredDbm = serving?.dbm ?? fallbackDbm;
 
-      setState(() {
-        _operatorName = opName.isNotEmpty
-            ? opName
-            : (simOp.isNotEmpty ? simOp : 'No Cellular Carrier');
-        _simOperatorName = simOp;
-        _mccMnc = netOp.isNotEmpty ? netOp : null;
-        _countryIso = country;
-        if (netType != null && netType.isNotEmpty) _networkType = netType;
-        _cells = parsed;
-        if (_selectedTower == null || !parsed.any((c) => c.cacheKey == _selectedTower!.cacheKey)) {
-          _selectedTower = serving;
-        } else {
-          _selectedTower = parsed.firstWhere(
-            (c) => c.cacheKey == _selectedTower!.cacheKey,
-            orElse: () => serving ?? _selectedTower!,
-          );
-        }
-        _primaryDbm = measuredDbm;
-        _primaryLevel = serving?.level ?? fallbackLevel;
+      if (measuredDbm != null && measuredDbm < 0 && measuredDbm > -150) {
+        _historyBuf.add(FlSpot(_sampleIdx.toDouble(), measuredDbm.toDouble()));
+        _sampleIdx++;
+        if (_historyBuf.length > 30) _historyBuf.removeAt(0);
+      }
 
-        if (measuredDbm != null && measuredDbm < 0 && measuredDbm > -150) {
-          _signalHistory.add(FlSpot(_sampleIdx.toDouble(), measuredDbm.toDouble()));
-          _sampleIdx++;
-          if (_signalHistory.length > 30) _signalHistory.removeAt(0);
-        }
-      });
+      final prevSel = _rf.value.selectedTower;
+      final nextSel = (prevSel != null && parsed.any((c) => c.cacheKey == prevSel.cacheKey))
+          ? parsed.firstWhere((c) => c.cacheKey == prevSel.cacheKey)
+          : serving;
+
+      _rf.value = _RfSnapshot(
+        operatorName: opName.isNotEmpty ? opName : (simOp.isNotEmpty ? simOp : 'No Cellular Carrier'),
+        simOperatorName: simOp,
+        networkType: (netType != null && netType.isNotEmpty) ? netType : _rf.value.networkType,
+        countryIso: country,
+        mccMnc: netOp.isNotEmpty ? netOp : null,
+        primaryDbm: measuredDbm,
+        primaryLevel: serving?.level ?? fallbackLevel,
+        cells: parsed,
+        selectedTower: nextSel,
+        history: List.of(_historyBuf),
+      );
 
       if (_alarmEnabled && measuredDbm != null && measuredDbm <= _alarmThresholdDbm) {
         _triggerWeakSignalAlert(measuredDbm);
@@ -364,25 +441,80 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
     }
   }
 
-  /// Resolves real physical cell tower lat/lon via BeaconDB (open MLS successor)
-  /// and Mylnikov OpenCellID proxy. Results are cached per Cell ID.
   Future<void> _resolveTowerCoordinates(List<RealCellTower> towers) async {
     final pending = towers.where((t) => t.canLookup && !_geoCache.containsKey(t.cacheKey)).take(6).toList();
-    if (pending.isEmpty) return;
+    if (pending.isNotEmpty) {
+      await Future.wait(pending.map((tower) async {
+        final geo = await _lookupCellGeo(tower);
+        _geoCache[tower.cacheKey] = geo;
+        if (geo.lat != null && geo.lon != null) {
+          tower.latitude = geo.lat;
+          tower.longitude = geo.lon;
+          tower.rangeMeters = geo.range;
+          tower.locationProvider = geo.provider;
+          tower.locationSource = TowerLocationSource.database;
+        }
+      }));
+    }
 
-    await Future.wait(pending.map((tower) async {
-      final geo = await _lookupCellGeo(tower);
-      _geoCache[tower.cacheKey] = geo;
-      if (geo.lat != null && geo.lon != null) {
-        tower.latitude = geo.lat;
-        tower.longitude = geo.lon;
-        tower.rangeMeters = geo.range;
-        tower.locationProvider = geo.provider;
-        tower.locationSource = TowerLocationSource.database;
-      }
-    }));
+    // Multi-tower trilateration query if multiple cells exist
+    final lookupable = towers.where((t) => t.canLookup).toList();
+    if (lookupable.length >= 2 && _trilateratedCenter == null) {
+      try {
+        final payload = lookupable
+            .map((t) => {
+                  'radioType': switch (t.radioType) {
+                    'NR' => 'nr',
+                    'WCDMA' => 'wcdma',
+                    'GSM' => 'gsm',
+                    _ => 'lte',
+                  },
+                  'mobileCountryCode': int.parse(t.mcc!),
+                  'mobileNetworkCode': int.parse(t.mnc!),
+                  'locationAreaCode': t.tac!,
+                  'cellId': t.cid!,
+                  if (t.dbm != null) 'signalStrength': t.dbm,
+                })
+            .toList();
+        final res = await http
+            .post(
+              Uri.parse('https://api.beacondb.net/v1/geolocate'),
+              headers: const {'Content-Type': 'application/json'},
+              body: jsonEncode({'considerIp': false, 'cellTowers': payload}),
+            )
+            .timeout(const Duration(seconds: 5));
+        if (res.statusCode == 200) {
+          final d = jsonDecode(res.body) as Map<String, dynamic>;
+          final loc = d['location'] as Map<String, dynamic>?;
+          final lat = (loc?['lat'] as num?)?.toDouble();
+          final lon = (loc?['lng'] as num?)?.toDouble();
+          if (lat != null && lon != null && mounted) {
+            setState(() {
+              _trilateratedCenter = lat_lng.LatLng(lat, lon);
+              _trilateratedAccuracy = (d['accuracy'] as num?)?.toDouble();
+            });
+          }
+        }
+      } catch (_) {}
+    }
 
-    if (mounted) setState(() {});
+    if (mounted) {
+      // Refresh snapshot notifier so markers appear smoothly
+      final cur = _rf.value;
+      _rf.value = _RfSnapshot(
+        operatorName: cur.operatorName,
+        simOperatorName: cur.simOperatorName,
+        networkType: cur.networkType,
+        countryIso: cur.countryIso,
+        mccMnc: cur.mccMnc,
+        primaryDbm: cur.primaryDbm,
+        primaryLevel: cur.primaryLevel,
+        cells: List.of(cur.cells),
+        selectedTower: cur.selectedTower,
+        history: cur.history,
+      );
+      setState(() {});
+    }
   }
 
   Future<_CachedTowerGeo> _lookupCellGeo(RealCellTower tower) async {
@@ -392,7 +524,6 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
       return const _CachedTowerGeo();
     }
 
-    // 1. BeaconDB (Ichnaea v1 API, open crowd-sourced cell database, no key)
     try {
       final ichnaeaRadio = switch (tower.radioType) {
         'NR' => 'nr',
@@ -417,7 +548,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
               ],
             }),
           )
-          .timeout(const Duration(seconds: 5));
+          .timeout(const Duration(seconds: 4));
 
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -431,12 +562,11 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
       }
     } catch (_) {}
 
-    // 2. Mylnikov OpenCellID + Mozilla open lookup
     try {
       final uri = Uri.parse(
         'https://api.mylnikov.org/geolocation/cell?v=1.1&data=open&mcc=$mcc&mnc=$mnc&lac=${tower.tac}&cellid=${tower.cid}',
       );
-      final res = await http.get(uri).timeout(const Duration(seconds: 5));
+      final res = await http.get(uri).timeout(const Duration(seconds: 3));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         if (data['result'] == 200 && data['data'] is Map) {
@@ -462,21 +592,10 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
     ScaffoldMessenger.of(context).clearSnackBars();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Row(
-          children: [
-            const Icon(CupertinoIcons.exclamationmark_triangle_fill, color: Colors.white, size: 20),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                'Weak Cellular Signal: $dbm dBm (threshold $_alarmThresholdDbm dBm)',
-                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-              ),
-            ),
-          ],
-        ),
+        content: Text('Weak Cellular Signal: $dbm dBm (below $_alarmThresholdDbm dBm)',
+            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
         backgroundColor: CyberColors.red,
         behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
     );
   }
@@ -485,39 +604,35 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
     if (_isPinging) return;
     setState(() {
       _isPinging = true;
-      _pingStatus = 'Testing edge responsiveness…';
+      _pingStatus = 'Measuring edge latency…';
     });
     final sw = Stopwatch()..start();
     try {
-      final res = await http
-          .get(Uri.parse('https://1.1.1.1/cdn-cgi/trace'))
-          .timeout(const Duration(seconds: 5));
+      final res = await http.get(Uri.parse('https://1.1.1.1/cdn-cgi/trace')).timeout(const Duration(seconds: 5));
       sw.stop();
       if (!mounted) return;
       if (res.statusCode == 200) {
         setState(() {
           _lastPingMs = sw.elapsedMilliseconds;
-          _pingStatus = 'HTTPS round-trip to Cloudflare Edge: ${sw.elapsedMilliseconds} ms';
+          _pingStatus = 'Cloudflare Edge round-trip: ${sw.elapsedMilliseconds} ms';
         });
       } else {
         setState(() => _pingStatus = 'Gateway returned HTTP ${res.statusCode}');
       }
     } catch (_) {
-      if (mounted) setState(() => _pingStatus = 'Ping timed out — check network connection');
+      if (mounted) setState(() => _pingStatus = 'Ping timed out — check mobile data');
     } finally {
       if (mounted) setState(() => _isPinging = false);
     }
   }
 
-  // --- GEO MATH ---
-
   double _distanceMeters(double lat1, double lon1, double lat2, double lon2) {
-    const earthRadius = 6371000.0;
+    const r = 6371000.0;
     final dLat = (lat2 - lat1) * (pi / 180.0);
     final dLon = (lon2 - lon1) * (pi / 180.0);
     final a = sin(dLat / 2) * sin(dLat / 2) +
         cos(lat1 * (pi / 180.0)) * cos(lat2 * (pi / 180.0)) * sin(dLon / 2) * sin(dLon / 2);
-    return earthRadius * 2 * atan2(sqrt(a), sqrt(1 - a));
+    return r * 2 * atan2(sqrt(a), sqrt(1 - a));
   }
 
   double _bearingDeg(double lat1, double lon1, double lat2, double lon2) {
@@ -540,15 +655,16 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
     return CyberColors.red;
   }
 
-  String _sigGrade(int? dbm) {
-    if (dbm == null) return 'NO SIGNAL';
-    if (dbm >= -80) return 'EXCELLENT';
-    if (dbm >= -92) return 'GOOD';
-    if (dbm >= -104) return 'MODERATE';
-    return 'WEAK';
+  String _friendlyVerdict(int? dbm) {
+    if (dbm == null) return 'Waiting for SIM / cellular signal';
+    if (dbm >= -80) return 'Excellent • Ideal for HD calls, 4K & fast VPN';
+    if (dbm >= -92) return 'Good • Smooth browsing & reliable tunnel';
+    if (dbm >= -104) return 'Moderate • May fluctuate indoors';
+    return 'Weak Signal • Move near window or switch to Wi-Fi';
   }
 
-  // --- BUILD ---
+  String _formatDistance(double meters) =>
+      meters >= 1000 ? '${(meters / 1000).toStringAsFixed(2)} km' : '${meters.toStringAsFixed(0)} m';
 
   @override
   Widget build(BuildContext context) {
@@ -558,21 +674,33 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
         child: Column(
           children: [
             _buildTopBar(),
-            _buildCarrierBanner(),
+            ValueListenableBuilder<_RfSnapshot>(
+              valueListenable: _rf,
+              builder: (_, snap, _) => _buildCarrierBanner(snap),
+            ),
             if (_locationPermissionDenied || _gpsServiceDisabled || _phonePermissionDenied)
               _buildPermissionBanner(),
             _buildSegmentedTabs(),
             Expanded(
               child: _isLoading
                   ? _buildLoading()
-                  : AnimatedSwitcher(
-                      duration: const Duration(milliseconds: 220),
-                      child: switch (_selectedTab) {
-                        0 => _buildMapTab(),
-                        1 => _buildTelemetryTab(),
-                        2 => _buildAzimuthTab(),
-                        _ => _buildTowersTab(),
-                      },
+                  : IndexedStack(
+                      index: _selectedTab,
+                      children: [
+                        _buildMapTab(),
+                        ValueListenableBuilder<_RfSnapshot>(
+                          valueListenable: _rf,
+                          builder: (_, snap, _) => _buildTelemetryTab(snap),
+                        ),
+                        ValueListenableBuilder<_RfSnapshot>(
+                          valueListenable: _rf,
+                          builder: (_, snap, _) => _buildAzimuthTab(snap),
+                        ),
+                        ValueListenableBuilder<_RfSnapshot>(
+                          valueListenable: _rf,
+                          builder: (_, snap, _) => _buildTowersTab(snap),
+                        ),
+                      ],
                     ),
             ),
           ],
@@ -583,76 +711,81 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
 
   Widget _buildTopBar() {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 10, 12, 6),
-      child: CyberScreenHeader(
-        title: 'Cellular Radar',
-        subtitle: '$_connectionMedium${_countryIso.isNotEmpty ? ' • $_countryIso' : ''}',
-        icon: CupertinoIcons.antenna_radiowaves_left_right,
-        actions: [
-          IconButton(
-            onPressed: _showAlarmSettingsDialog,
-            icon: Icon(
-              _alarmEnabled ? CupertinoIcons.bell_fill : CupertinoIcons.bell_slash_fill,
-              color: _alarmEnabled ? CyberColors.amber : CyberColors.textMuted,
-              size: 20,
+      padding: const EdgeInsets.fromLTRB(20, 8, 12, 4),
+      child: ValueListenableBuilder<_RfSnapshot>(
+        valueListenable: _rf,
+        builder: (_, snap, _) => CyberScreenHeader(
+          title: 'Cellular Radar',
+          subtitle: '$_connectionMedium${snap.countryIso.isNotEmpty ? ' • ${snap.countryIso}' : ''}',
+          icon: CupertinoIcons.antenna_radiowaves_left_right,
+          actions: [
+            IconButton(
+              onPressed: _showAlarmSettingsDialog,
+              icon: Icon(
+                _alarmEnabled ? CupertinoIcons.bell_fill : CupertinoIcons.bell_slash_fill,
+                color: _alarmEnabled ? CyberColors.amber : CyberColors.textMuted,
+                size: 20,
+              ),
+              tooltip: 'Signal Drop Alert',
             ),
-            tooltip: 'Signal Drop Alert',
-          ),
-          IconButton(
-            onPressed: _initAll,
-            icon: const Icon(CupertinoIcons.arrow_clockwise, color: CyberColors.cyan, size: 20),
-            tooltip: 'Rescan Cells & GPS',
-          ),
-        ],
+            IconButton(
+              onPressed: _initAll,
+              icon: const Icon(CupertinoIcons.arrow_clockwise, color: CyberColors.cyan, size: 20),
+              tooltip: 'Rescan Cells & GPS',
+            ),
+          ],
+        ),
       ),
     );
   }
 
-  Widget _buildCarrierBanner() {
-    final dbm = _primaryDbm;
+  Widget _buildCarrierBanner(_RfSnapshot snap) {
+    final dbm = snap.primaryDbm;
     final sigColor = _sigColor(dbm);
-    final serving = _cells.where((c) => c.isRegistered).firstOrNull;
-    final bandInfo = serving != null ? serving.bandLabel : (_mccMnc != null ? 'PLMN $_mccMnc' : 'Standby');
+    final bars = dbm == null ? 0 : (dbm >= -80 ? 5 : dbm >= -90 ? 4 : dbm >= -100 ? 3 : dbm >= -110 ? 2 : 1);
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
       child: CyberCard(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         radius: 16,
         borderColor: sigColor.withValues(alpha: 0.25),
         child: Row(
           children: [
-            Container(
-              width: 10,
-              height: 10,
-              decoration: BoxDecoration(
-                color: sigColor,
-                shape: BoxShape.circle,
-                boxShadow: [BoxShadow(color: sigColor.withValues(alpha: 0.7), blurRadius: 8)],
-              ),
+            // 5-bar signal meter
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: List.generate(5, (i) {
+                final on = i < bars;
+                return Container(
+                  width: 3.5,
+                  height: 6.0 + i * 3.0,
+                  margin: const EdgeInsets.only(right: 2.5),
+                  decoration: BoxDecoration(
+                    color: on ? sigColor : Colors.white12,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                );
+              }),
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 10),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
+                  Text(snap.operatorName,
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13),
+                      overflow: TextOverflow.ellipsis),
                   Text(
-                    _operatorName,
-                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14),
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    '$_networkType • $bandInfo',
+                    '${snap.networkType}${snap.selectedTower != null ? ' • ${snap.selectedTower!.bandLabel}' : ''}',
                     style: const TextStyle(color: CyberColors.cyan, fontSize: 11, fontWeight: FontWeight.w600),
                     overflow: TextOverflow.ellipsis,
                   ),
                 ],
               ),
             ),
-            const SizedBox(width: 8),
             CyberBadge(
-              label: dbm != null ? '$dbm dBm' : (_primaryLevel != null ? 'LVL $_primaryLevel/4' : 'NO CELL'),
+              label: dbm != null ? '$dbm dBm' : (snap.primaryLevel != null ? 'LVL ${snap.primaryLevel}/4' : 'NO CELL'),
               color: sigColor,
             ),
           ],
@@ -663,23 +796,20 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
 
   Widget _buildPermissionBanner() {
     final msg = _gpsServiceDisabled
-        ? 'GPS / Location services are turned off. Enable Location to map nearby towers.'
-        : 'Location & Phone permissions are needed to read real cell tower IDs (CID/TAC/dBm) from Android.';
+        ? 'Turn on GPS / Location Services to locate nearby cell towers on the map.'
+        : 'Allow Location & Phone permissions so Android can report your real cell tower IDs and signal strength.';
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 6, 20, 2),
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 2),
       child: CyberCard(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         radius: 14,
         borderColor: CyberColors.amber.withValues(alpha: 0.35),
         backgroundColor: CyberColors.amber.withValues(alpha: 0.08),
         child: Row(
           children: [
-            const Icon(CupertinoIcons.exclamationmark_triangle_fill, color: CyberColors.amber, size: 18),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(msg, style: const TextStyle(color: Colors.white70, fontSize: 11)),
-            ),
+            const Icon(CupertinoIcons.exclamationmark_triangle_fill, color: CyberColors.amber, size: 17),
             const SizedBox(width: 8),
+            Expanded(child: Text(msg, style: const TextStyle(color: Colors.white70, fontSize: 11))),
             TextButton(
               onPressed: () async {
                 if (_gpsServiceDisabled) {
@@ -693,12 +823,8 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                   }
                 }
               },
-              style: TextButton.styleFrom(
-                foregroundColor: CyberColors.amber,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              ),
               child: Text(_gpsServiceDisabled ? 'Enable' : 'Allow',
-                  style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                  style: const TextStyle(color: CyberColors.amber, fontWeight: FontWeight.bold, fontSize: 12)),
             ),
           ],
         ),
@@ -709,13 +835,13 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
   Widget _buildSegmentedTabs() {
     final items = [
       ('Map', CupertinoIcons.map_fill),
-      ('Telemetry', CupertinoIcons.waveform_path_ecg),
-      ('Bearing', CupertinoIcons.compass_fill),
-      ('Cells (${_cells.length})', CupertinoIcons.antenna_radiowaves_left_right),
+      ('Signal', CupertinoIcons.waveform_path_ecg),
+      ('Compass', CupertinoIcons.compass_fill),
+      ('Towers', CupertinoIcons.antenna_radiowaves_left_right),
     ];
 
     return Container(
-      margin: const EdgeInsets.fromLTRB(20, 8, 20, 6),
+      margin: const EdgeInsets.fromLTRB(20, 6, 20, 6),
       padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
         color: Colors.black.withValues(alpha: 0.35),
@@ -727,10 +853,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
           final active = _selectedTab == i;
           return Expanded(
             child: GestureDetector(
-              onTap: () {
-                HapticFeedback.selectionClick();
-                setState(() => _selectedTab = i);
-              },
+              onTap: () => _setTab(i),
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 180),
                 padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
@@ -766,22 +889,17 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
   }
 
   // =========================================================================
-  // TAB 0: REAL MAP + VERIFIED TOWERS + TIMING ADVANCE RING
+  // TAB 0: 60FPS SMOOTH INTERACTIVE MAP
   // =========================================================================
 
   Widget _buildMapTab() {
-    final center = _userLocation ?? const lat_lng.LatLng(6.9271, 79.8612);
-    final mappedTowers = _cells.where((c) => c.hasCoordinates).toList();
-    final active = _selectedTower ?? _cells.where((c) => c.isRegistered).firstOrNull;
+    final center = _userLocation ?? _trilateratedCenter ?? const lat_lng.LatLng(6.9271, 79.8612);
+    final snap = _rf.value;
+    final mappedTowers = snap.cells.where((c) => c.hasCoordinates).toList();
+    final active = snap.selectedTower ?? snap.cells.where((c) => c.isRegistered).firstOrNull;
     final hasActiveGeo = active != null && active.hasCoordinates && _userLocation != null;
 
-    final double? distMeters = hasActiveGeo
-        ? _distanceMeters(_userLocation!.latitude, _userLocation!.longitude, active.latitude!, active.longitude!)
-        : null;
-    final double? bearing = hasActiveGeo
-        ? _bearingDeg(_userLocation!.latitude, _userLocation!.longitude, active.latitude!, active.longitude!)
-        : null;
-    final taMeters = active?.timingAdvanceMeters;
+    final rangeRing = active?.estimatedSignalRadiusMeters;
 
     final tileUrl = switch (_mapTileStyle) {
       0 => 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png',
@@ -796,7 +914,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
           margin: const EdgeInsets.fromLTRB(16, 4, 16, 84),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(22),
-            border: Border.all(color: CyberColors.cyan.withValues(alpha: 0.2)),
+            border: Border.all(color: CyberColors.cyan.withValues(alpha: 0.22)),
           ),
           clipBehavior: Clip.antiAlias,
           child: FlutterMap(
@@ -804,8 +922,9 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
             options: MapOptions(
               initialCenter: center,
               initialZoom: _userLocation != null ? 14.8 : 11.5,
-              minZoom: 5.0,
+              minZoom: 4.0,
               maxZoom: 18.5,
+              interactionOptions: const InteractionOptions(flags: InteractiveFlag.all),
             ),
             children: [
               TileLayer(
@@ -813,21 +932,32 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                 subdomains: subdomains,
                 userAgentPackageName: 'com.warpshield.vpn',
               ),
-              // Timing Advance distance ring around user if tower unmapped or as cross-check
-              if (_userLocation != null && taMeters != null)
+              if (_userLocation != null && rangeRing != null)
                 CircleLayer(
                   circles: [
                     CircleMarker(
                       point: _userLocation!,
-                      radius: taMeters,
+                      radius: rangeRing,
                       useRadiusInMeter: true,
-                      color: CyberColors.amber.withValues(alpha: 0.06),
-                      borderColor: CyberColors.amber.withValues(alpha: 0.55),
+                      color: CyberColors.amber.withValues(alpha: 0.05),
+                      borderColor: CyberColors.amber.withValues(alpha: 0.48),
                       borderStrokeWidth: 1.5,
                     ),
                   ],
                 ),
-              // Verified Tower Coverage Circles
+              if (_trilateratedCenter != null)
+                CircleLayer(
+                  circles: [
+                    CircleMarker(
+                      point: _trilateratedCenter!,
+                      radius: (_trilateratedAccuracy ?? 350).clamp(100, 1500),
+                      useRadiusInMeter: true,
+                      color: CyberColors.violet.withValues(alpha: 0.08),
+                      borderColor: CyberColors.violet.withValues(alpha: 0.45),
+                      borderStrokeWidth: 1.5,
+                    ),
+                  ],
+                ),
               if (mappedTowers.isNotEmpty)
                 CircleLayer(
                   circles: mappedTowers.map((t) {
@@ -835,21 +965,20 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                     final col = isServing ? CyberColors.cyan : CyberColors.violet;
                     return CircleMarker(
                       point: lat_lng.LatLng(t.latitude!, t.longitude!),
-                      radius: (t.rangeMeters ?? 350).clamp(120, 2000),
+                      radius: (t.rangeMeters ?? 380).clamp(140, 2000),
                       useRadiusInMeter: true,
-                      color: col.withValues(alpha: 0.10),
-                      borderColor: col.withValues(alpha: 0.45),
+                      color: col.withValues(alpha: 0.11),
+                      borderColor: col.withValues(alpha: 0.5),
                       borderStrokeWidth: 1.5,
                     );
                   }).toList(),
                 ),
-              // Line from user to active mapped tower
               if (hasActiveGeo)
                 PolylineLayer(
                   polylines: [
                     Polyline(
                       points: [_userLocation!, lat_lng.LatLng(active.latitude!, active.longitude!)],
-                      strokeWidth: 2.5,
+                      strokeWidth: 2.8,
                       color: CyberColors.cyan,
                     ),
                   ],
@@ -865,17 +994,17 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                         alignment: Alignment.center,
                         children: [
                           Container(
-                            width: 36,
-                            height: 36,
+                            width: 38,
+                            height: 38,
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
                               color: CyberColors.cyan.withValues(alpha: 0.22),
-                              border: Border.all(color: CyberColors.cyan.withValues(alpha: 0.6)),
+                              border: Border.all(color: CyberColors.cyan.withValues(alpha: 0.65)),
                             ),
                           ),
                           Container(
-                            width: 16,
-                            height: 16,
+                            width: 15,
+                            height: 15,
                             decoration: BoxDecoration(
                               color: CyberColors.cyan,
                               shape: BoxShape.circle,
@@ -891,8 +1020,8 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                     final col = isServing ? CyberColors.cyan : CyberColors.violet;
                     return Marker(
                       point: lat_lng.LatLng(t.latitude!, t.longitude!),
-                      width: 64,
-                      height: 54,
+                      width: 72,
+                      height: 56,
                       child: GestureDetector(
                         onTap: () => _showTowerSheet(t),
                         child: Column(
@@ -904,20 +1033,16 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                                 color: CyberColors.surface,
                                 shape: BoxShape.circle,
                                 border: Border.all(color: col, width: 2),
-                                boxShadow: [BoxShadow(color: col.withValues(alpha: 0.5), blurRadius: 8)],
+                                boxShadow: [BoxShadow(color: col.withValues(alpha: 0.55), blurRadius: 8)],
                               ),
-                              child: Icon(
-                                CupertinoIcons.antenna_radiowaves_left_right,
-                                color: col,
-                                size: 15,
-                              ),
+                              child: Icon(CupertinoIcons.antenna_radiowaves_left_right, color: col, size: 15),
                             ),
                             const SizedBox(height: 2),
                             Container(
                               padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
                               decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.8),
-                                borderRadius: BorderRadius.circular(4),
+                                color: Colors.black.withValues(alpha: 0.85),
+                                borderRadius: BorderRadius.circular(5),
                               ),
                               child: Text(
                                 '${t.radioType}${t.pci != null ? ' #${t.pci}' : ''}',
@@ -935,66 +1060,32 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
           ),
         ),
 
-        // TOP HUD
+        // TOP GPS / STATUS CHIP
         Positioned(
-          top: 14,
-          left: 26,
-          right: 26,
-          child: CyberCard(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-            radius: 14,
-            child: Row(
-              children: [
-                Icon(
-                  hasActiveGeo ? CupertinoIcons.location_north_fill : CupertinoIcons.antenna_radiowaves_left_right,
-                  color: hasActiveGeo ? CyberColors.cyan : CyberColors.amber,
-                  size: 16,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        hasActiveGeo
-                            ? 'TOWER LOCATED (${active.locationProvider ?? 'OPEN DB'})'
-                            : (_cells.isEmpty ? 'NO MODEM CELL DATA' : 'SERVING CELL UNMAPPED IN OPEN DB'),
-                        style: const TextStyle(
-                          color: CyberColors.textSecondary,
-                          fontSize: 9,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 0.8,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        hasActiveGeo
-                            ? '${_formatDistance(distMeters!)} • ${bearing!.toStringAsFixed(0)}° ${_cardinal(bearing)}'
-                            : (taMeters != null
-                                ? 'Timing Advance ring: ~${taMeters.toStringAsFixed(0)}m radius'
-                                : (_cells.isNotEmpty
-                                    ? 'CID ${active?.cid ?? '-'} • TAC ${active?.tac ?? '-'}'
-                                    : 'GPS active • insert SIM / enable mobile radio')),
-                        style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ],
-                  ),
-                ),
-                CyberBadge(
-                  label: _userLocation != null
-                      ? 'GPS ±${(_gpsAccuracy ?? 0).toStringAsFixed(0)}m'
-                      : 'NO GPS',
-                  color: _userLocation != null ? CyberColors.green : CyberColors.amber,
-                ),
-              ],
-            ),
+          top: 12,
+          left: 24,
+          right: 24,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              CyberBadge(
+                label: _userLocation != null ? 'GPS ±${(_gpsAccuracy ?? 0).toStringAsFixed(0)}m' : 'LOCATING GPS…',
+                color: _userLocation != null ? CyberColors.green : CyberColors.amber,
+                pulse: _userLocation != null,
+              ),
+              CyberBadge(
+                label: mappedTowers.isNotEmpty
+                    ? '${mappedTowers.length} VERIFIED TOWER${mappedTowers.length == 1 ? '' : 'S'}'
+                    : (rangeRing != null ? 'SIGNAL RING ~${_formatDistance(rangeRing)}' : 'RADAR READY'),
+                color: mappedTowers.isNotEmpty ? CyberColors.cyan : CyberColors.amber,
+              ),
+            ],
           ),
         ),
 
-        // MAP CONTROLS
+        // FLOATING MAP CONTROLS (top-right above bottom card)
         Positioned(
-          bottom: 98,
+          bottom: 186,
           right: 26,
           child: Column(
             children: [
@@ -1002,34 +1093,109 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                 setState(() => _mapTileStyle = (_mapTileStyle + 1) % 3);
               }),
               const SizedBox(height: 8),
+              if (hasActiveGeo) ...[
+                _mapFab('fit', CupertinoIcons.arrow_up_left_arrow_down_right, () {
+                  final bounds = LatLngBounds.fromPoints([
+                    _userLocation!,
+                    lat_lng.LatLng(active.latitude!, active.longitude!),
+                  ]);
+                  _mapController.fitCamera(CameraFit.bounds(bounds: bounds, padding: const EdgeInsets.all(75)));
+                }),
+                const SizedBox(height: 8),
+              ],
               _mapFab('zin', Icons.add, () {
-                _mapController.move(_mapController.camera.center, _mapController.camera.zoom + 1.0);
+                _animatedMapMove(_mapController.camera.center, (_mapController.camera.zoom + 1.2).clamp(4.0, 18.5));
               }),
               const SizedBox(height: 8),
               _mapFab('zout', Icons.remove, () {
-                _mapController.move(_mapController.camera.center, _mapController.camera.zoom - 1.0);
+                _animatedMapMove(_mapController.camera.center, (_mapController.camera.zoom - 1.2).clamp(4.0, 18.5));
               }),
               const SizedBox(height: 8),
-              FloatingActionButton(
+              FloatingActionButton.small(
                 heroTag: 'recenter_gps',
-                mini: false,
                 backgroundColor: CyberColors.cyan,
                 onPressed: () async {
                   HapticFeedback.lightImpact();
-                  await _determineUserPosition();
-                  if (_userLocation != null) {
-                    _mapController.move(_userLocation!, 15.5);
-                  }
+                  if (_userLocation != null) _animatedMapMove(_userLocation!, 15.6);
+                  await _determineUserPosition(animateTo: true);
                 },
                 child: _isLocating
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(color: Colors.black, strokeWidth: 2),
-                      )
-                    : const Icon(CupertinoIcons.location_fill, color: Colors.black, size: 22),
+                    ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(color: Colors.black, strokeWidth: 2))
+                    : const Icon(CupertinoIcons.location_fill, color: Colors.black, size: 18),
               ),
             ],
+          ),
+        ),
+
+        // USER-FRIENDLY BOTTOM TOWER SUMMARY CARD
+        Positioned(
+          left: 24,
+          right: 24,
+          bottom: 94,
+          child: ValueListenableBuilder<_RfSnapshot>(
+            valueListenable: _rf,
+            builder: (_, s, _) {
+              final cur = s.selectedTower ?? s.cells.where((c) => c.isRegistered).firstOrNull;
+              final curHasGeo = cur != null && cur.hasCoordinates && _userLocation != null;
+              final d = curHasGeo
+                  ? _distanceMeters(_userLocation!.latitude, _userLocation!.longitude, cur.latitude!, cur.longitude!)
+                  : null;
+              final b = curHasGeo
+                  ? _bearingDeg(_userLocation!.latitude, _userLocation!.longitude, cur.latitude!, cur.longitude!)
+                  : null;
+
+              return CyberCard(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                radius: 16,
+                borderColor: CyberColors.cyan.withValues(alpha: 0.25),
+                onTap: cur == null ? null : () => _showTowerSheet(cur),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(9),
+                      decoration: BoxDecoration(
+                        color: (curHasGeo ? CyberColors.cyan : CyberColors.amber).withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      child: Icon(
+                        curHasGeo ? CupertinoIcons.location_north_fill : CupertinoIcons.antenna_radiowaves_left_right,
+                        color: curHasGeo ? CyberColors.cyan : CyberColors.amber,
+                        size: 18,
+                      ),
+                    ),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            cur == null
+                                ? 'No active SIM cell detected'
+                                : (curHasGeo
+                                    ? '${cur.displayName} • ${_formatDistance(d!)} ${_cardinal(b!)}'
+                                    : '${cur.displayName}${cur.timingAdvanceMeters != null ? ' (~${cur.timingAdvanceMeters!.toStringAsFixed(0)}m TA)' : ''}'),
+                            style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w800),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            cur == null
+                                ? 'Showing your live GPS position on map'
+                                : (curHasGeo
+                                    ? 'Exact tower from ${cur.locationProvider} • Tap for specs'
+                                    : _friendlyVerdict(s.primaryDbm)),
+                            style: const TextStyle(color: CyberColors.textSecondary, fontSize: 10),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (cur != null)
+                      const Icon(CupertinoIcons.chevron_right, color: CyberColors.textMuted, size: 15),
+                  ],
+                ),
+              );
+            },
           ),
         ),
       ],
@@ -1039,25 +1205,20 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
   Widget _mapFab(String tag, IconData icon, VoidCallback onTap) {
     return FloatingActionButton.small(
       heroTag: tag,
-      backgroundColor: CyberColors.surfaceRaised,
+      backgroundColor: CyberColors.surface.withValues(alpha: 0.92),
       onPressed: onTap,
-      child: Icon(icon, color: Colors.white, size: 18),
+      child: Icon(icon, color: Colors.white, size: 17),
     );
   }
 
-  String _formatDistance(double meters) {
-    if (meters >= 1000) return '${(meters / 1000).toStringAsFixed(2)} km';
-    return '${meters.toStringAsFixed(0)} m';
-  }
-
   // =========================================================================
-  // TAB 1: REAL RF TELEMETRY & SIGNAL GRAPH
+  // TAB 1: TELEMETRY & FRIENDLY QUALITY GUIDE
   // =========================================================================
 
-  Widget _buildTelemetryTab() {
-    final dbm = _primaryDbm;
+  Widget _buildTelemetryTab(_RfSnapshot snap) {
+    final dbm = snap.primaryDbm;
     final sigColor = _sigColor(dbm);
-    final active = _selectedTower ?? _cells.where((c) => c.isRegistered).firstOrNull;
+    final active = snap.selectedTower ?? snap.cells.where((c) => c.isRegistered).firstOrNull;
     final progress = dbm == null ? 0.0 : ((dbm + 125) / 65.0).clamp(0.0, 1.0);
 
     return SingleChildScrollView(
@@ -1066,34 +1227,34 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           CyberCard(
-            borderColor: sigColor.withValues(alpha: 0.3),
+            borderColor: sigColor.withValues(alpha: 0.35),
             glow: true,
             child: Column(
               children: [
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    const Text(
-                      'MEASURED RF SIGNAL',
-                      style: TextStyle(color: CyberColors.textSecondary, fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 1.2),
-                    ),
-                    CyberBadge(label: _sigGrade(dbm), color: sigColor),
+                    const Text('LIVE SIGNAL STRENGTH',
+                        style: TextStyle(color: CyberColors.textSecondary, fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 1.2)),
+                    CyberBadge(label: snap.networkType, color: sigColor),
                   ],
                 ),
-                const SizedBox(height: 14),
+                const SizedBox(height: 12),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.baseline,
                   textBaseline: TextBaseline.alphabetic,
                   children: [
-                    Text(
-                      dbm != null ? '$dbm' : '--',
-                      style: TextStyle(color: sigColor, fontSize: 50, fontWeight: FontWeight.w900),
-                    ),
+                    Text(dbm != null ? '$dbm' : '--',
+                        style: TextStyle(color: sigColor, fontSize: 48, fontWeight: FontWeight.w900)),
                     const SizedBox(width: 6),
                     const Text('dBm', style: TextStyle(color: CyberColors.textSecondary, fontSize: 16, fontWeight: FontWeight.w700)),
                   ],
                 ),
+                const SizedBox(height: 6),
+                Text(_friendlyVerdict(dbm),
+                    style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600),
+                    textAlign: TextAlign.center),
                 const SizedBox(height: 12),
                 ClipRRect(
                   borderRadius: BorderRadius.circular(6),
@@ -1104,21 +1265,10 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                     minHeight: 8,
                   ),
                 ),
-                const SizedBox(height: 8),
-                const Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text('-125 dBm', style: TextStyle(color: CyberColors.textMuted, fontSize: 10)),
-                    Text('-90 dBm', style: TextStyle(color: CyberColors.textMuted, fontSize: 10)),
-                    Text('-60 dBm', style: TextStyle(color: CyberColors.textMuted, fontSize: 10)),
-                  ],
-                ),
               ],
             ),
           ),
           const SizedBox(height: 14),
-
-          // Live measured chart
           CyberCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1130,30 +1280,24 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                       children: [
                         Icon(CupertinoIcons.graph_square_fill, color: CyberColors.cyan, size: 16),
                         SizedBox(width: 8),
-                        Text('LIVE SIGNAL HISTORY', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w800)),
+                        Text('SIGNAL STABILITY', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w800)),
                       ],
                     ),
-                    Text('${_signalHistory.length} samples', style: const TextStyle(color: CyberColors.textMuted, fontSize: 10)),
+                    Text('${snap.history.length} samples', style: const TextStyle(color: CyberColors.textMuted, fontSize: 10)),
                   ],
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
                 SizedBox(
-                  height: 130,
-                  child: _signalHistory.length < 2
-                      ? const Center(
-                          child: Text(
-                            'Waiting for real modem dBm samples…',
-                            style: TextStyle(color: CyberColors.textMuted, fontSize: 12),
-                          ),
-                        )
+                  height: 120,
+                  child: snap.history.length < 2
+                      ? const Center(child: Text('Collecting live modem samples…', style: TextStyle(color: CyberColors.textMuted, fontSize: 12)))
                       : LineChart(
                           LineChartData(
                             gridData: FlGridData(
                               show: true,
                               drawVerticalLine: false,
                               horizontalInterval: 15,
-                              getDrawingHorizontalLine: (_) =>
-                                  FlLine(color: Colors.white.withValues(alpha: 0.05), strokeWidth: 1),
+                              getDrawingHorizontalLine: (_) => FlLine(color: Colors.white.withValues(alpha: 0.05), strokeWidth: 1),
                             ),
                             titlesData: FlTitlesData(
                               leftTitles: AxisTitles(
@@ -1161,8 +1305,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                                   showTitles: true,
                                   reservedSize: 34,
                                   interval: 20,
-                                  getTitlesWidget: (v, _) =>
-                                      Text('${v.toInt()}', style: const TextStyle(color: CyberColors.textMuted, fontSize: 9)),
+                                  getTitlesWidget: (v, _) => Text('${v.toInt()}', style: const TextStyle(color: CyberColors.textMuted, fontSize: 9)),
                                 ),
                               ),
                               bottomTitles: const AxisTitles(sideTitles: SideTitles(showTitles: false)),
@@ -1174,7 +1317,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                             maxY: -60,
                             lineBarsData: [
                               LineChartBarData(
-                                spots: _signalHistory,
+                                spots: snap.history,
                                 isCurved: true,
                                 color: sigColor,
                                 barWidth: 2.5,
@@ -1190,8 +1333,6 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
             ),
           ),
           const SizedBox(height: 14),
-
-          // Gateway Ping
           CyberCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -1228,8 +1369,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
             ),
           ),
           const SizedBox(height: 18),
-
-          const CyberSectionHeader(title: 'Radio Access Parameters'),
+          const CyberSectionHeader(title: 'Tower & Radio Details'),
           const SizedBox(height: 10),
           GridView.count(
             shrinkWrap: true,
@@ -1237,23 +1377,18 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
             crossAxisCount: 2,
             crossAxisSpacing: 10,
             mainAxisSpacing: 10,
-            childAspectRatio: 2.05,
+            childAspectRatio: 1.9,
             children: [
-              _metricTile('RSRP', active?.rsrp != null ? '${active!.rsrp} dBm' : 'N/A', CupertinoIcons.bolt_fill, CyberColors.cyan),
-              _metricTile('RSRQ', active?.rsrq != null ? '${active!.rsrq} dB' : 'N/A', CupertinoIcons.waveform, CyberColors.green),
-              _metricTile('SINR', active?.sinr != null ? '${active!.sinr} dB' : 'N/A', CupertinoIcons.antenna_radiowaves_left_right, CyberColors.violet),
-              _metricTile('ASU', active?.asu != null ? '${active!.asu}' : 'N/A', CupertinoIcons.chart_bar_alt_fill, CyberColors.amber),
-              _metricTile('CELL ID (CID)', active?.cid != null ? '${active!.cid}' : 'N/A', CupertinoIcons.number_square_fill, Colors.white70),
-              _metricTile('TAC / LAC', active?.tac != null ? '${active!.tac}' : 'N/A', CupertinoIcons.square_grid_2x2_fill, Colors.white70),
-              _metricTile('PCI / PSC', active?.pci != null ? '${active!.pci}' : 'N/A', CupertinoIcons.tag_fill, Colors.white70),
-              _metricTile(
-                'TIMING ADVANCE',
-                active?.timingAdvance != null
-                    ? 'TA ${active!.timingAdvance} (~${active.timingAdvanceMeters!.toStringAsFixed(0)}m)'
-                    : 'N/A',
-                CupertinoIcons.timer,
-                CyberColors.cyan,
-              ),
+              _metricTile('SIGNAL POWER (RSRP)', active?.rsrp != null ? '${active!.rsrp} dBm' : 'N/A',
+                  active?.rsrp != null ? (active!.rsrp! >= -95 ? 'Strong' : 'Fair') : 'Modem dependent', CyberColors.cyan),
+              _metricTile('SIGNAL CLARITY (RSRQ)', active?.rsrq != null ? '${active!.rsrq} dB' : 'N/A',
+                  active?.rsrq != null ? (active!.rsrq! >= -12 ? 'Low congestion' : 'Busy tower') : 'Modem dependent', CyberColors.green),
+              _metricTile('NOISE RATIO (SINR)', active?.sinr != null ? '${active!.sinr} dB' : 'N/A',
+                  active?.sinr != null ? (active!.sinr! >= 10 ? 'Fast throughput' : 'Noisy RF') : 'Modem dependent', CyberColors.violet),
+              _metricTile('EST. TOWER RANGE', active?.estimatedSignalRadiusMeters != null ? '~${_formatDistance(active!.estimatedSignalRadiusMeters!)}' : 'N/A',
+                  active?.timingAdvance != null ? 'From Timing Advance' : 'From Signal Path-Loss', CyberColors.amber),
+              _metricTile('CELL ID (CID)', active?.cid != null ? '${active!.cid}' : 'N/A', 'Unique sector ID', Colors.white70),
+              _metricTile('AREA CODE (TAC/LAC)', active?.tac != null ? '${active!.tac}' : 'N/A', 'Tracking region', Colors.white70),
             ],
           ),
         ],
@@ -1261,7 +1396,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
     );
   }
 
-  Widget _metricTile(String title, String val, IconData icon, Color iconColor) {
+  Widget _metricTile(String title, String val, String hint, Color accent) {
     return CyberCard(
       padding: const EdgeInsets.all(12),
       radius: 14,
@@ -1269,32 +1404,21 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Row(
-            children: [
-              Icon(icon, size: 12, color: iconColor),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  title,
-                  style: const TextStyle(color: CyberColors.textMuted, fontSize: 9, fontWeight: FontWeight.w800),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
+          Text(title, style: TextStyle(color: accent, fontSize: 9, fontWeight: FontWeight.w800), overflow: TextOverflow.ellipsis),
           const Spacer(),
-          Text(val, style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis),
+          Text(val, style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w800), overflow: TextOverflow.ellipsis),
+          Text(hint, style: const TextStyle(color: CyberColors.textMuted, fontSize: 10), overflow: TextOverflow.ellipsis),
         ],
       ),
     );
   }
 
   // =========================================================================
-  // TAB 2: AZIMUTH BEARING TO REAL TOWER
+  // TAB 2: LIVE ROTATING AZIMUTH COMPASS
   // =========================================================================
 
-  Widget _buildAzimuthTab() {
-    final active = _selectedTower ?? _cells.where((c) => c.isRegistered).firstOrNull;
+  Widget _buildAzimuthTab(_RfSnapshot snap) {
+    final active = snap.selectedTower ?? snap.cells.where((c) => c.isRegistered).firstOrNull;
     final hasGeo = active != null && active.hasCoordinates && _userLocation != null;
 
     if (!hasGeo) {
@@ -1306,30 +1430,27 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
             children: [
               Container(
                 padding: const EdgeInsets.all(18),
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: CyberColors.amber.withValues(alpha: 0.14),
-                ),
+                decoration: BoxDecoration(shape: BoxShape.circle, color: CyberColors.amber.withValues(alpha: 0.14)),
                 child: const Icon(CupertinoIcons.compass, color: CyberColors.amber, size: 42),
               ),
               const SizedBox(height: 16),
               Text(
-                active == null ? 'No Cellular Tower Detected' : 'Tower Coordinates Not in Open DB',
+                active == null ? 'No Active Cell Tower' : 'Tower Coordinates Not in Open DB',
                 style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800),
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 8),
               Text(
                 active == null
-                    ? 'Android did not report any active SIM/modem cells. Ensure Location & Phone permissions are granted and mobile radio is on.'
-                    : 'Serving Cell ${active.displayName} (MCC ${active.mcc ?? '-'}, MNC ${active.mnc ?? '-'}, TAC ${active.tac ?? '-'}) has not been mapped in BeaconDB / OpenCellDB yet, so exact bearing cannot be computed honestly.',
+                    ? 'Waiting for Android TelephonyManager cell info.'
+                    : '${active.displayName} (MCC ${active.mcc ?? '-'}, MNC ${active.mnc ?? '-'}, TAC ${active.tac ?? '-'}) is not yet mapped in BeaconDB / OpenCellDB.',
                 style: const TextStyle(color: CyberColors.textSecondary, fontSize: 12, height: 1.5),
                 textAlign: TextAlign.center,
               ),
-              if (active?.timingAdvanceMeters != null) ...[
-                const SizedBox(height: 16),
+              if (active != null && active.estimatedSignalRadiusMeters != null) ...[
+                const SizedBox(height: 14),
                 CyberBadge(
-                  label: 'TIMING ADVANCE ESTIMATE: ~${active!.timingAdvanceMeters!.toStringAsFixed(0)}m',
+                  label: 'ESTIMATED DISTANCE: ~${_formatDistance(active.estimatedSignalRadiusMeters!)}',
                   color: CyberColors.cyan,
                 ),
               ],
@@ -1342,109 +1463,140 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
     final bearing = _bearingDeg(_userLocation!.latitude, _userLocation!.longitude, active.latitude!, active.longitude!);
     final distM = _distanceMeters(_userLocation!.latitude, _userLocation!.longitude, active.latitude!, active.longitude!);
 
-    return SingleChildScrollView(
-      padding: const EdgeInsets.fromLTRB(20, 12, 20, 100),
-      child: Column(
-        children: [
-          CyberCard(
-            borderColor: CyberColors.cyan.withValues(alpha: 0.25),
-            child: Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(color: CyberColors.cyan.withValues(alpha: 0.14), shape: BoxShape.circle),
-                  child: const Icon(CupertinoIcons.compass_fill, color: CyberColors.cyan, size: 26),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(active.displayName, style: const TextStyle(color: CyberColors.textSecondary, fontSize: 10, fontWeight: FontWeight.w700)),
-                      const SizedBox(height: 2),
-                      Text(
-                        'Bearing ${bearing.toStringAsFixed(1)}° ${_cardinal(bearing)}',
-                        style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800),
+    return ValueListenableBuilder<double?>(
+      valueListenable: _phoneHeading,
+      builder: (_, heading, _) {
+        final h = heading ?? 0.0;
+        final relativeDeg = ((bearing - h) + 540.0) % 360.0 - 180.0;
+        final aligned = heading != null && relativeDeg.abs() <= 14.0;
+        if (aligned && !_alignedHapticSent) {
+          _alignedHapticSent = true;
+          HapticFeedback.lightImpact();
+        } else if (!aligned) {
+          _alignedHapticSent = false;
+        }
+        final col = aligned ? CyberColors.green : CyberColors.cyan;
+
+        return SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 100),
+          child: Column(
+            children: [
+              CyberCard(
+                borderColor: col.withValues(alpha: 0.35),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(color: col.withValues(alpha: 0.14), shape: BoxShape.circle),
+                      child: Icon(CupertinoIcons.compass_fill, color: col, size: 26),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            aligned ? 'FACING CELL TOWER!' : 'TURN PHONE TOWARD ${_cardinal(bearing)}',
+                            style: TextStyle(color: col, fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 1),
+                          ),
+                          const SizedBox(height: 2),
+                          Text('${bearing.toStringAsFixed(0)}° ${_cardinal(bearing)} • ${_formatDistance(distM)}',
+                              style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800)),
+                          Text(
+                            heading != null ? 'Phone heading: ${heading.toStringAsFixed(0)}°' : 'Static North-up (no compass sensor)',
+                            style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11),
+                          ),
+                        ],
                       ),
-                      Text(
-                        'Resolved via ${active.locationProvider ?? 'Open DB'} • ${_formatDistance(distM)} away',
-                        style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11),
-                      ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 28),
-          SizedBox(
-            width: 250,
-            height: 250,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                Container(
-                  width: 244,
-                  height: 244,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(color: CyberColors.cyan.withValues(alpha: 0.25), width: 2),
-                  ),
-                ),
-                for (final r in [90.0, 160.0])
-                  Container(
-                    width: r,
-                    height: r,
-                    decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Colors.white.withValues(alpha: 0.06))),
-                  ),
-                const Positioned(top: 8, child: Text('N', style: TextStyle(color: CyberColors.cyan, fontWeight: FontWeight.w900, fontSize: 13))),
-                const Positioned(bottom: 8, child: Text('S', style: TextStyle(color: Colors.white54, fontWeight: FontWeight.bold, fontSize: 12))),
-                const Positioned(left: 10, child: Text('W', style: TextStyle(color: Colors.white54, fontWeight: FontWeight.bold, fontSize: 12))),
-                const Positioned(right: 10, child: Text('E', style: TextStyle(color: Colors.white54, fontWeight: FontWeight.bold, fontSize: 12))),
-                Transform.rotate(
-                  angle: bearing * (pi / 180.0),
-                  child: Column(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: CyberColors.cyan,
-                          shape: BoxShape.circle,
-                          boxShadow: [BoxShadow(color: CyberColors.cyan.withValues(alpha: 0.7), blurRadius: 12)],
+              ),
+              const SizedBox(height: 26),
+              SizedBox(
+                width: 256,
+                height: 256,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    // Rotating North-referenced compass ring
+                    Transform.rotate(
+                      angle: -h * (pi / 180.0),
+                      child: SizedBox(
+                        width: 250,
+                        height: 250,
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            Container(
+                              width: 244,
+                              height: 244,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                border: Border.all(color: col.withValues(alpha: 0.25), width: 2),
+                              ),
+                            ),
+                            for (final r in [92.0, 162.0])
+                              Container(
+                                width: r,
+                                height: r,
+                                decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Colors.white.withValues(alpha: 0.06))),
+                              ),
+                            const Positioned(top: 8, child: Text('N', style: TextStyle(color: CyberColors.cyan, fontWeight: FontWeight.w900, fontSize: 13))),
+                            const Positioned(bottom: 8, child: Text('S', style: TextStyle(color: Colors.white54, fontWeight: FontWeight.bold, fontSize: 12))),
+                            const Positioned(left: 10, child: Text('W', style: TextStyle(color: Colors.white54, fontWeight: FontWeight.bold, fontSize: 12))),
+                            const Positioned(right: 10, child: Text('E', style: TextStyle(color: Colors.white54, fontWeight: FontWeight.bold, fontSize: 12))),
+                          ],
                         ),
-                        child: const Icon(CupertinoIcons.antenna_radiowaves_left_right, size: 15, color: Colors.black),
                       ),
-                      Container(width: 2, height: 86, color: CyberColors.cyan.withValues(alpha: 0.7)),
-                      const SizedBox(height: 86),
-                    ],
-                  ),
+                    ),
+                    // Tower target pointer relative to phone heading
+                    Transform.rotate(
+                      angle: (bearing - h) * (pi / 180.0),
+                      child: Column(
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: col,
+                              shape: BoxShape.circle,
+                              boxShadow: [BoxShadow(color: col.withValues(alpha: 0.75), blurRadius: 14)],
+                            ),
+                            child: const Icon(CupertinoIcons.antenna_radiowaves_left_right, size: 15, color: Colors.black),
+                          ),
+                          Container(width: 2.5, height: 86, color: col.withValues(alpha: 0.8)),
+                          const SizedBox(height: 86),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: CyberColors.surface,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white, width: 2),
+                      ),
+                      child: const Icon(CupertinoIcons.device_phone_portrait, color: Colors.white, size: 18),
+                    ),
+                  ],
                 ),
-                Container(
-                  padding: const EdgeInsets.all(8),
-                  decoration: BoxDecoration(
-                    color: CyberColors.surface,
-                    shape: BoxShape.circle,
-                    border: Border.all(color: Colors.white, width: 2),
-                  ),
-                  child: const Icon(CupertinoIcons.device_phone_portrait, color: Colors.white, size: 18),
+              ),
+              const SizedBox(height: 24),
+              CyberCard(
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  children: [
+                    _statCol('DISTANCE', _formatDistance(distM)),
+                    _statCol('TOWER', '${bearing.toStringAsFixed(0)}°'),
+                    _statCol('PHONE', heading != null ? '${heading.toStringAsFixed(0)}°' : '--'),
+                    _statCol('SOURCE', active.locationProvider ?? 'DB'),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
-          const SizedBox(height: 28),
-          CyberCard(
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceAround,
-              children: [
-                _statCol('DISTANCE', _formatDistance(distM)),
-                _statCol('AZIMUTH', '${bearing.toStringAsFixed(0)}°'),
-                _statCol('RADIO', active.radioType),
-                _statCol('GPS ACC', '±${(_gpsAccuracy ?? 0).toStringAsFixed(0)}m'),
-              ],
-            ),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 
@@ -1459,11 +1611,11 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
   }
 
   // =========================================================================
-  // TAB 3: REAL MODEM CELLS LIST
+  // TAB 3: DETECTED TOWERS LIST
   // =========================================================================
 
-  Widget _buildTowersTab() {
-    if (_cells.isEmpty) {
+  Widget _buildTowersTab(_RfSnapshot snap) {
+    if (snap.cells.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -1476,9 +1628,9 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                 const Text('No Cell Towers Reported', style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
                 const SizedBox(height: 6),
                 Text(
-                  _simOperatorName.isEmpty
-                      ? 'No active SIM/cellular cells found on this device.'
-                      : 'SIM ($_simOperatorName) detected, waiting for modem cell info.',
+                  snap.simOperatorName.isEmpty
+                      ? 'No active SIM/cellular cells reported by Android.'
+                      : 'SIM (${snap.simOperatorName}) detected; waiting for modem cell info.',
                   style: const TextStyle(color: CyberColors.textSecondary, fontSize: 12),
                   textAlign: TextAlign.center,
                 ),
@@ -1497,9 +1649,9 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
 
     return ListView.builder(
       padding: const EdgeInsets.fromLTRB(20, 6, 20, 100),
-      itemCount: _cells.length,
+      itemCount: snap.cells.length,
       itemBuilder: (context, index) {
-        final t = _cells[index];
+        final t = snap.cells[index];
         final isServing = t.isRegistered;
         final col = isServing ? CyberColors.cyan : CyberColors.violet;
         final dist = (t.hasCoordinates && _userLocation != null)
@@ -1517,10 +1669,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
               children: [
                 Container(
                   padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: col.withValues(alpha: 0.16),
-                    shape: BoxShape.circle,
-                  ),
+                  decoration: BoxDecoration(color: col.withValues(alpha: 0.16), shape: BoxShape.circle),
                   child: Icon(CupertinoIcons.antenna_radiowaves_left_right, color: col, size: 18),
                 ),
                 const SizedBox(width: 12),
@@ -1538,7 +1687,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                           if (isServing) const CyberBadge(label: 'SERVING', color: CyberColors.cyan),
                         ],
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 3),
                       Text(
                         '${t.bandLabel}${t.pci != null ? ' • PCI ${t.pci}' : ''}${t.tac != null ? ' • TAC ${t.tac}' : ''}',
                         style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11),
@@ -1548,9 +1697,9 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                       Text(
                         dist != null
                             ? '$dist away (${t.locationProvider})'
-                            : (t.timingAdvanceMeters != null
-                                ? 'TA ~${t.timingAdvanceMeters!.toStringAsFixed(0)}m'
-                                : 'Location unmapped in Open DB'),
+                            : (t.estimatedSignalRadiusMeters != null
+                                ? 'Est. radius ~${_formatDistance(t.estimatedSignalRadiusMeters!)}'
+                                : 'Unmapped in Open DB'),
                         style: TextStyle(
                           color: dist != null ? CyberColors.green : CyberColors.textMuted,
                           fontSize: 10,
@@ -1564,10 +1713,8 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
-                    Text(
-                      t.dbm != null ? '${t.dbm} dBm' : '--',
-                      style: TextStyle(color: _sigColor(t.dbm), fontWeight: FontWeight.w800, fontSize: 12),
-                    ),
+                    Text(t.dbm != null ? '${t.dbm} dBm' : '--',
+                        style: TextStyle(color: _sigColor(t.dbm), fontWeight: FontWeight.w800, fontSize: 12)),
                     const SizedBox(height: 4),
                     const Icon(CupertinoIcons.chevron_right, color: CyberColors.textMuted, size: 14),
                   ],
@@ -1599,9 +1746,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Center(
-              child: Container(width: 40, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2))),
-            ),
+            Center(child: Container(width: 40, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2)))),
             const SizedBox(height: 16),
             Row(
               children: [
@@ -1615,10 +1760,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                     ],
                   ),
                 ),
-                IconButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  icon: const Icon(CupertinoIcons.xmark_circle_fill, color: Colors.white38),
-                ),
+                IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(CupertinoIcons.xmark_circle_fill, color: Colors.white38)),
               ],
             ),
             const SizedBox(height: 14),
@@ -1627,7 +1769,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
               radius: 16,
               child: Column(
                 children: [
-                  _sheetRow('Carrier / PLMN', '$_operatorName (${t.mcc ?? '-'}-${t.mnc ?? '-'})'),
+                  _sheetRow('Carrier / PLMN', '${_rf.value.operatorName} (${t.mcc ?? '-'}-${t.mnc ?? '-'})'),
                   const Divider(color: Colors.white10),
                   _sheetRow('Band / Channel', t.bandLabel),
                   const Divider(color: Colors.white10),
@@ -1638,9 +1780,9 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                   _sheetRow('PCI / PSC', '${t.pci ?? 'N/A'}'),
                   const Divider(color: Colors.white10),
                   _sheetRow('Signal', '${t.dbm ?? 'N/A'} dBm${t.rsrp != null ? ' (RSRP ${t.rsrp})' : ''}'),
-                  if (t.timingAdvanceMeters != null) ...[
+                  if (t.estimatedSignalRadiusMeters != null) ...[
                     const Divider(color: Colors.white10),
-                    _sheetRow('Timing Advance', 'TA ${t.timingAdvance} (~${t.timingAdvanceMeters!.toStringAsFixed(0)} m)'),
+                    _sheetRow('Est. Signal Range', '~${_formatDistance(t.estimatedSignalRadiusMeters!)}'),
                   ],
                   if (t.hasCoordinates) ...[
                     const Divider(color: Colors.white10),
@@ -1682,15 +1824,23 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                   Expanded(
                     child: ElevatedButton.icon(
                       onPressed: () {
-                        setState(() {
-                          _selectedTower = t;
-                          _selectedTab = 0;
-                        });
+                        final cur = _rf.value;
+                        _rf.value = _RfSnapshot(
+                          operatorName: cur.operatorName,
+                          simOperatorName: cur.simOperatorName,
+                          networkType: cur.networkType,
+                          countryIso: cur.countryIso,
+                          mccMnc: cur.mccMnc,
+                          primaryDbm: cur.primaryDbm,
+                          primaryLevel: cur.primaryLevel,
+                          cells: cur.cells,
+                          selectedTower: t,
+                          history: cur.history,
+                        );
                         Navigator.pop(ctx);
+                        _setTab(0);
                         Future.delayed(const Duration(milliseconds: 120), () {
-                          try {
-                            _mapController.move(lat_lng.LatLng(t.latitude!, t.longitude!), 15.8);
-                          } catch (_) {}
+                          _animatedMapMove(lat_lng.LatLng(t.latitude!, t.longitude!), 15.8);
                         });
                       },
                       icon: const Icon(CupertinoIcons.location_fill, size: 16),
@@ -1737,10 +1887,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialog) => AlertDialog(
           backgroundColor: CyberColors.surface,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-            side: const BorderSide(color: Colors.white12),
-          ),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20), side: const BorderSide(color: Colors.white12)),
           title: const Row(
             children: [
               Icon(CupertinoIcons.bell_fill, color: CyberColors.amber, size: 20),
@@ -1774,11 +1921,7 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                     selected: sel,
                     selectedColor: CyberColors.amber,
                     backgroundColor: CyberColors.surfaceRaised,
-                    labelStyle: TextStyle(
-                      color: sel ? Colors.black : Colors.white70,
-                      fontSize: 11,
-                      fontWeight: FontWeight.bold,
-                    ),
+                    labelStyle: TextStyle(color: sel ? Colors.black : Colors.white70, fontSize: 11, fontWeight: FontWeight.bold),
                     onSelected: (ok) {
                       if (ok) {
                         setState(() => _alarmThresholdDbm = t);
@@ -1805,16 +1948,12 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
     return Center(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          const SizedBox(
-            width: 56,
-            height: 56,
-            child: CircularProgressIndicator(color: CyberColors.cyan, strokeWidth: 3),
-          ),
-          const SizedBox(height: 18),
-          const Text('Reading Cellular Modem & GPS…', style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 6),
-          const Text('Querying serving cells and open tower geolocation', style: TextStyle(color: CyberColors.textSecondary, fontSize: 12)),
+        children: const [
+          SizedBox(width: 56, height: 56, child: CircularProgressIndicator(color: CyberColors.cyan, strokeWidth: 3)),
+          SizedBox(height: 18),
+          Text('Reading Cellular Modem & GPS…', style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
+          SizedBox(height: 6),
+          Text('Scanning serving cells and tower coordinates', style: TextStyle(color: CyberColors.textSecondary, fontSize: 12)),
         ],
       ).animate().fadeIn(),
     );
