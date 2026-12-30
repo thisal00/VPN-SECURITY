@@ -54,6 +54,22 @@ void main() {
       final invalid = WarpConfig.fromMap({'private_key': 'short'});
       expect(invalid.isValid, isFalse);
     });
+
+    test('sanitizes directive injection attempts and invalid IPs', () {
+      final cfg = WarpConfig.fromMap({
+        'private_key': validKey,
+        'peer_public_key': WarpConfig.warpPeerPublicKey,
+        'local_ipv4': '172.16.0.9\nPostUp = evil_cmd',
+        'local_ipv6': 'not-an-ip\nPreUp = bad',
+      }).withEndpoint('bad\nendpoint');
+
+      expect(cfg.ipv4, '172.16.0.2');
+      expect(cfg.ipv6, isEmpty);
+      expect(cfg.endpoint, WarpConfig.failoverEndpoints.first);
+      final quick = cfg.generateWgQuickConfig();
+      expect(quick, isNot(contains('PostUp')));
+      expect(quick, isNot(contains('PreUp')));
+    });
   });
 
   group('WifiSecurityService', () {

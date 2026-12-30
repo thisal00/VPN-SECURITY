@@ -8,17 +8,23 @@
 [![Flutter](https://img.shields.io/badge/Flutter-3.41%2B-02569B?logo=flutter)](https://flutter.dev/)
 [![Protocol](https://img.shields.io/badge/Tunnel-WireGuard%20%2F%20AmneziaWG-00D4FF)](#architecture)
 [![Platform](https://img.shields.io/badge/Android-API%2024%2B-3DDC84?logo=android)](#getting-started)
-[![Security](https://img.shields.io/badge/Keystore-Hardware%20AES--256-10B981)](SECURITY.md)
+[![Security](https://img.shields.io/badge/Cross--App%20Isolation-FLAG__SECURE%20%2B%20Keystore-10B981)](SECURITY.md)
 
 </div>
+
+---
+
+## Screenshots
+
+| VPN Shield Dashboard | Cross-App Security Settings | Spy Cam Radar | Tunnel Handshake Logs | Onboarding |
+| :---: | :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/01_vpn_dashboard.png" width="170" alt="VPN Dashboard" /> | <img src="docs/screenshots/03_security_settings.png" width="170" alt="Security Settings" /> | <img src="docs/screenshots/02_spy_cam_detector.png" width="170" alt="Spy Cam Detector" /> | <img src="docs/screenshots/04_tunnel_logs.png" width="170" alt="Tunnel Logs" /> | <img src="docs/screenshots/05_onboarding.png" width="170" alt="Onboarding" /> |
 
 ---
 
 ## Overview
 
 **Secure+ Cyber Shield** combines a Cloudflare WARP WireGuard/AmneziaWG VPN tunnel with on-device RF, Wi-Fi, LAN, and egress diagnostics—built with Flutter, native Android Kotlin (`TelephonyManager`, `WifiManager`, `VpnService`), and hardware-backed key storage.
-
-Unlike wrapper apps that rely on shared static keys or simulated radar screens, every module uses live device APIs and cryptographic verification:
 
 - **Handshake-Verified VPN**: Generates Curve25519 keys on-device, registers only the public key with Cloudflare WARP, verifies an actual WireGuard handshake (`latestHandshakeEpochMillis > 0`), and fails over across multiple UDP ports (`2408`, `500`, `1701`, `4500`, `894`).
 - **Real Cell Tower Radar**: Queries Android `TelephonyManager` for serving and neighboring cells (`CID`, `TAC`, `PCI`, `ARFCN`, `RSRP`, `RSRQ`, `SINR`, `Timing Advance`) and resolves real tower coordinates via **BeaconDB** and **OpenCellDB**.
@@ -40,24 +46,26 @@ flowchart LR
     AWG -->|"Android VpnService"| CF["Cloudflare WARP Anycast\n(UDP 2408 / 500 / 1701 / 4500 / 894)"]
 
     VC -->|"AES-256 Encrypted"| KS["Android Hardware Keystore\n(flutter_secure_storage)"]
-    WS -->|"MethodChannel"| NAT["MainActivity.kt\nWifiManager & Settings"]
+    WS -->|"MethodChannel"| NAT["MainActivity.kt\nFLAG_SECURE • Tapjacking • Wi-Fi"]
     CT -->|"MethodChannel"| TEL["MainActivity.kt\nTelephonyManager"]
     CT -->|"HTTPS Geolocation"| BDB["BeaconDB & OpenCellDB"]
 ```
 
 ---
 
-## Security Controls
+## Security & Cross-App Isolation Controls
 
 | Control | Implementation |
 | :--- | :--- |
-| **Zero Embedded Secrets** | No hardcoded WireGuard private keys or API secrets in source; Curve25519 key pairs are generated natively on first connect. |
-| **Hardware Keystore** | Tunnel identity and DNS preferences stored in `EncryptedSharedPreferences`; Android cloud backups disabled (`android:allowBackup="false"`). |
-| **HTTPS-Only Telemetry** | All IP trace, GeoIP, and cell-lookup calls use HTTPS; cleartext HTTP dependencies removed. |
-| **Android Kill Switch** | Direct integration with Android System VPN Settings (`Always-on VPN` and `Block connections without VPN`). |
-| **Release Obfuscation** | R8 code shrinking, resource shrinking, and ProGuard rules enabled in release builds (`android/app/proguard-rules.pro`). |
+| **Screen & Recents Privacy** | `WindowManager.LayoutParams.FLAG_SECURE` enabled by default to block third-party screen recording and Recents thumbnail leaks (toggleable in Settings). |
+| **Anti-Tapjacking Overlay Guard** | `filterTouchesWhenObscured = true` applied recursively to the root view hierarchy to drop touches when another app draws an overlay. |
+| **Sensitive Clipboard Guard** | Copied IPs, GPS coordinates, and logs are flagged `ClipDescription.EXTRA_IS_SENSITIVE` (Android 13+) and auto-cleared after 60 seconds. |
+| **TLS-Only & System CA Pinning** | `network_security_config.xml` sets `cleartextTrafficPermitted="false"` and trusts system CAs only (blocks rogue user MITM certs). |
+| **Backup & Extraction Lock** | `android:allowBackup="false"`, `backup_rules.xml`, and `data_extraction_rules.xml` exclude Keystore & preferences from cloud/ADB/D2D extraction. |
+| **Config Injection Sanitization** | `WarpConfig` strips control characters/newlines and validates IPv4/IPv6/Base64 keys before rendering `wg-quick` configs. |
+| **Release Hardening** | R8 code shrinking, resource shrinking, and ProGuard rules enabled in release builds (`android/app/proguard-rules.pro`). |
 
-See [SECURITY.md](SECURITY.md) for full details.
+See [SECURITY.md](SECURITY.md) for the full security model.
 
 ---
 
@@ -68,15 +76,16 @@ lib/
 ├── main.dart                     # App shell, VPN dashboard, endpoint selector
 ├── vpn_controller.dart           # Handshake-verified tunnel lifecycle & RX/TX stats
 ├── warp_api.dart                 # Native Curve25519 keygen & WARP registration
-├── warp_config.dart              # wg-quick builder, DNS profiles & port failover
+├── warp_config.dart              # Sanitized wg-quick builder, DNS & failover
 ├── warp_storage.dart             # Android Keystore storage & schema migration
+├── security_utils.dart           # Sensitive clipboard auto-clear & FLAG_SECURE bridge
 ├── wifi_security_service.dart    # Native Wi-Fi radio stats, TLS/DNS audit & connect
 ├── wifi_scanner_screen.dart      # Wi-Fi Audit UI & in-app Connect modal sheet
 ├── cellular_tracker_screen.dart  # Real TelephonyManager map, telemetry & azimuth
 ├── spy_camera_detector.dart      # Wi-Fi OUI/SSID + LAN RTSP camera port scanner
 ├── network_intel_screen.dart     # HTTPS IP intelligence & Cloudflare trace check
 ├── security_logs_screen.dart     # Live copyable WireGuard & registration logs
-├── settings_screen.dart          # DNS filtering, kill switch & identity reset
+├── settings_screen.dart          # Cross-app isolation, DNS filter & key reset
 └── ui/cyber_theme.dart           # Shared glassmorphic Cyber UI design system
 ```
 
@@ -100,5 +109,5 @@ flutter install --release
 ## Verification
 
 - `flutter analyze` — 0 issues across the entire workspace
-- `flutter test` — 11/11 unit & widget tests passing
+- `flutter test` — 12/12 unit & widget tests passing
 - `flutter build apk --release` — release APK compiled (`build/app/outputs/flutter-apk/app-release.apk`)

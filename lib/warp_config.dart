@@ -1,9 +1,10 @@
+import 'dart:io';
+
 /// WARP WireGuard configuration builder.
 ///
 /// Keys are always generated on-device (real Curve25519 via the native
-/// AmneziaWG crypto) and registered with Cloudflare. There are no shared or
-/// hard-coded private keys any more – a shared key is revoked quickly by
-/// Cloudflare and was the main reason the tunnel never passed traffic.
+/// AmneziaWG crypto) and registered with Cloudflare. Every field is sanitized
+/// before generating wg-quick configs to prevent directive injection.
 class WarpConfig {
   /// Cloudflare WARP peer public key (identical for every WARP account).
   static const String warpPeerPublicKey = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
@@ -23,6 +24,8 @@ class WarpConfig {
 
   static const int mtu = 1280;
   static const int keepAlive = 25;
+  static final RegExp _b64KeyRegex = RegExp(r'^[A-Za-z0-9+/]{42,43}=$');
+  static final RegExp _endpointRegex = RegExp(r'^[A-Za-z0-9.\-]+:[0-9]{1,5}$');
 
   final String privateKey;
   final String peerPublicKey;
@@ -38,26 +41,53 @@ class WarpConfig {
     required this.endpoint,
   });
 
+  static String _sanitize(String raw) =>
+      raw.replaceAll(RegExp(r'[\r\n\x00\[\]#;]'), '').trim();
+
+  static String _cleanIpv4(String raw) {
+    final s = _sanitize(raw).split('/').first;
+    final parsed = InternetAddress.tryParse(s);
+    if (parsed != null && parsed.type == InternetAddressType.IPv4) return parsed.address;
+    return '172.16.0.2';
+  }
+
+  static String _cleanIpv6(String raw) {
+    final s = _sanitize(raw).split('/').first;
+    if (s.isEmpty) return '';
+    final parsed = InternetAddress.tryParse(s);
+    if (parsed != null && parsed.type == InternetAddressType.IPv6) return parsed.address;
+    return '';
+  }
+
+  static String _cleanEndpoint(String raw) {
+    final s = _sanitize(raw);
+    return _endpointRegex.hasMatch(s) ? s : failoverEndpoints.first;
+  }
+
   WarpConfig withEndpoint(String newEndpoint) => WarpConfig(
         privateKey: privateKey,
         peerPublicKey: peerPublicKey,
         ipv4: ipv4,
         ipv6: ipv6,
-        endpoint: newEndpoint,
+        endpoint: _cleanEndpoint(newEndpoint),
       );
 
   factory WarpConfig.fromMap(Map<String, String> keys) {
-    final pk = keys['peer_public_key'] ?? '';
+    final priv = _sanitize(keys['private_key'] ?? '');
+    final pk = _sanitize(keys['peer_public_key'] ?? '');
     return WarpConfig(
-      privateKey: keys['private_key'] ?? '',
+      privateKey: priv,
       peerPublicKey: pk.isNotEmpty ? pk : warpPeerPublicKey,
-      ipv4: (keys['local_ipv4'] ?? '').isNotEmpty ? keys['local_ipv4']! : '172.16.0.2',
-      ipv6: keys['local_ipv6'] ?? '',
+      ipv4: _cleanIpv4(keys['local_ipv4'] ?? ''),
+      ipv6: _cleanIpv6(keys['local_ipv6'] ?? ''),
       endpoint: failoverEndpoints.first,
     );
   }
 
-  bool get isValid => privateKey.length == 44 && peerPublicKey.length == 44;
+  bool get isValid =>
+      _b64KeyRegex.hasMatch(privateKey) &&
+      _b64KeyRegex.hasMatch(peerPublicKey) &&
+      _endpointRegex.hasMatch(endpoint);
 
   String get endpointHost => endpoint.split(':').first;
 

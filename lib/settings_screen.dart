@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'security_logs_screen.dart';
+import 'security_utils.dart';
 import 'ui/cyber_theme.dart';
 import 'vpn_controller.dart';
 import 'warp_storage.dart';
@@ -19,6 +20,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   bool _killSwitch = false;
   bool _autoConnectWifi = true;
+  bool _screenSecurity = true;
   String _dnsMode = 'malware';
   bool _isLoading = true;
 
@@ -32,11 +34,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final kill = await WarpStorage.getKillSwitch();
     final auto = await WarpStorage.getAutoConnectWifi();
     final dns = await WarpStorage.getDnsMode();
+    final screenSec = await ScreenSecurityService.getEnabled();
     if (mounted) {
       setState(() {
         _killSwitch = kill;
         _autoConnectWifi = auto;
         _dnsMode = dns;
+        _screenSecurity = screenSec;
         _isLoading = false;
       });
     }
@@ -83,7 +87,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             children: [
               const CyberScreenHeader(
                 title: 'Settings',
-                subtitle: 'Tunnel security, DNS filtering & diagnostics',
+                subtitle: 'Tunnel security, cross-app isolation & DNS',
                 icon: CupertinoIcons.settings,
               ),
               const SizedBox(height: 20),
@@ -127,6 +131,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   setState(() => _autoConnectWifi = v);
                   await WarpStorage.setAutoConnectWifi(v);
                 },
+              ),
+              const SizedBox(height: 22),
+              const CyberSectionHeader(title: 'Cross-App & IPC Isolation'),
+              const SizedBox(height: 10),
+              _switchCard(
+                icon: CupertinoIcons.eye_slash_fill,
+                title: 'Screen & Recents Privacy (FLAG_SECURE)',
+                subtitle: 'Blocks screen capture & recent-apps thumbnails from leaking IPs, cells & logs',
+                value: _screenSecurity,
+                onChanged: (v) async {
+                  final updated = await ScreenSecurityService.setEnabled(v);
+                  if (mounted) setState(() => _screenSecurity = updated);
+                },
+              ),
+              const SizedBox(height: 8),
+              CyberCard(
+                padding: const EdgeInsets.all(14),
+                radius: 16,
+                child: Column(
+                  children: [
+                    _hardeningRow('Anti-Tapjacking Overlay Guard', 'filterTouchesWhenObscured', CyberColors.green),
+                    const Divider(color: Colors.white10),
+                    _hardeningRow('Sensitive Clipboard Guard', 'EXTRA_IS_SENSITIVE + 60s wipe', CyberColors.green),
+                    const Divider(color: Colors.white10),
+                    _hardeningRow('TLS-Only Network Policy', 'Cleartext HTTP & User CAs blocked', CyberColors.green),
+                    const Divider(color: Colors.white10),
+                    _hardeningRow('Backup & Cloud Extraction', 'Disabled (allowBackup=false)', CyberColors.green),
+                  ],
+                ),
               ),
               const SizedBox(height: 22),
               const CyberSectionHeader(title: 'Cloudflare DNS Mode'),
@@ -236,6 +269,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _hardeningRow(String label, String detail, Color color) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
+                Text(detail, style: const TextStyle(color: CyberColors.textSecondary, fontSize: 10)),
+              ],
+            ),
+          ),
+          CyberBadge(label: 'ENFORCED', color: color),
+        ],
       ),
     );
   }

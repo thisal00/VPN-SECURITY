@@ -3,10 +3,10 @@ import 'dart:io';
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:http/http.dart' as http;
 
+import 'security_utils.dart';
 import 'ui/cyber_theme.dart';
 
 class NetworkIntelScreen extends StatefulWidget {
@@ -235,8 +235,12 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
           borderColor: statusCol.withValues(alpha: 0.35),
           glow: true,
           onTap: () {
-            Clipboard.setData(ClipboardData(text: _ip));
-            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Copied IP: $_ip')));
+            SafeClipboard.copySensitive(
+              context,
+              text: _ip,
+              label: 'Public IP',
+              snackMessage: 'Copied IP: $_ip (auto-clears in 60s)',
+            );
           },
           child: Column(
             children: [

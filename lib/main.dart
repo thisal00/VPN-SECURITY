@@ -104,7 +104,7 @@ class _MainSuperAppShellState extends State<MainSuperAppShell> {
             child: IndexedStack(
               index: _currentTab,
               children: [
-                _VpnDashboard(
+                VpnDashboard(
                   vpn: _vpn,
                   onOpenSignals: () => setState(() => _currentTab = 1),
                   onOpenLogs: () => _openLogsSheet(context),
@@ -168,12 +168,13 @@ class _MainSuperAppShellState extends State<MainSuperAppShell> {
   }
 }
 
-class _VpnDashboard extends StatelessWidget {
+class VpnDashboard extends StatelessWidget {
   final VpnController vpn;
   final VoidCallback onOpenSignals;
   final VoidCallback onOpenLogs;
 
-  const _VpnDashboard({
+  const VpnDashboard({
+    super.key,
     required this.vpn,
     required this.onOpenSignals,
     required this.onOpenLogs,

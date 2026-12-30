@@ -2,6 +2,9 @@ package com.warpshield.vpn
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -12,19 +15,25 @@ import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSuggestion
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.provider.Settings
 import android.telephony.*
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
 import androidx.core.content.ContextCompat
-import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
 
 /**
- * Native helpers that Flutter plugins don't cover:
+ * Native bridge for:
+ *  - cross-app hardening (FLAG_SECURE screen privacy, tapjacking protection, sensitive clipboard)
  *  - real cell tower / radio telemetry from TelephonyManager
  *  - detailed current Wi-Fi radio info (RSSI, link speed, frequency)
  *  - joining a Wi-Fi network from inside the app
@@ -33,9 +42,50 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
 
     private val channelName = "com.warpshield.vpn/native"
+    private val prefsName = "warp_shield_native_sec"
+    private val keyScreenSecure = "flag_secure_enabled"
     private val reqAddWifi = 7712
     private var pendingWifiResult: MethodChannel.Result? = null
     private val main = Handler(Looper.getMainLooper())
+    private var clearClipboardRunnable: Runnable? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        applyScreenSecurity(isScreenSecurityEnabled())
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyTapjackingProtection()
+        applyScreenSecurity(isScreenSecurityEnabled())
+    }
+
+    private fun isScreenSecurityEnabled(): Boolean {
+        return getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+            .getBoolean(keyScreenSecure, true)
+    }
+
+    private fun applyScreenSecurity(enabled: Boolean) {
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun applyTapjackingProtection() {
+        val root = window.decorView
+        setFilterTouchesRecursive(root)
+    }
+
+    private fun setFilterTouchesRecursive(view: View) {
+        view.filterTouchesWhenObscured = true
+        if (view is ViewGroup) {
+            for (i in 0 until view.childCount) {
+                setFilterTouchesRecursive(view.getChildAt(i))
+            }
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -54,6 +104,22 @@ class MainActivity : FlutterActivity() {
                     call.argument<String>("security") ?: "open",
                     result
                 )
+                "setScreenSecurity" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: true
+                    getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                        .edit()
+                        .putBoolean(keyScreenSecure, enabled)
+                        .apply()
+                    applyScreenSecurity(enabled)
+                    result.success(enabled)
+                }
+                "getScreenSecurity" -> result.success(isScreenSecurityEnabled())
+                "copySensitive" -> {
+                    val text = call.argument<String>("text") ?: ""
+                    val label = call.argument<String>("label") ?: "Secure+ Data"
+                    copySensitive(text, label)
+                    result.success(true)
+                }
                 "openVpnSettings" -> { openIntent(Intent(Settings.ACTION_VPN_SETTINGS)); result.success(true) }
                 "openWifiSettings" -> {
                     val i = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
@@ -67,9 +133,37 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
-        } catch (e: Throwable) {
-            result.error("native_error", e.message, null)
+        } catch (_: Throwable) {
+            result.error("native_error", "Native security operation failed", null)
         }
+    }
+
+    private fun copySensitive(text: String, label: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = ClipData.newPlainText(label, text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        cm.setPrimaryClip(clip)
+
+        // Auto-clear sensitive clipboard data after 60s to prevent cross-app snooping
+        clearClipboardRunnable?.let { main.removeCallbacks(it) }
+        val r = Runnable {
+            try {
+                val current = cm.primaryClip?.getItemAt(0)?.text?.toString()
+                if (current == text) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        cm.clearPrimaryClip()
+                    } else {
+                        cm.setPrimaryClip(ClipData.newPlainText("", ""))
+                    }
+                }
+            } catch (_: Throwable) {}
+        }
+        clearClipboardRunnable = r
+        main.postDelayed(r, 60_000L)
     }
 
     private fun openIntent(i: Intent) {
@@ -261,7 +355,17 @@ class MainActivity : FlutterActivity() {
 
     @Suppress("DEPRECATION")
     private fun connectWifi(ssid: String, password: String, security: String, result: MethodChannel.Result) {
-        if (ssid.isEmpty()) { result.error("bad_ssid", "SSID is empty", null); return }
+        val ssidBytes = ssid.toByteArray(Charsets.UTF_8)
+        if (ssidBytes.isEmpty() || ssidBytes.size > 32) {
+            result.error("bad_ssid", "SSID must be 1..32 bytes", null)
+            return
+        }
+        val allowedSecurity = setOf("wpa3", "wpa2", "wpa", "wep", "owe", "eap", "open")
+        if (!allowedSecurity.contains(security)) {
+            result.error("bad_security", "Unsupported security type", null)
+            return
+        }
+
         val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         if (!wm.isWifiEnabled && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) wm.isWifiEnabled = true
 
@@ -295,11 +399,11 @@ class MainActivity : FlutterActivity() {
         }
 
         val conf = WifiConfiguration()
-        conf.SSID = "\"" + ssid + "\""
+        conf.SSID = "\"" + ssid.replace("\"", "") + "\""
         when (security) {
-            "wpa3", "wpa2", "wpa" -> conf.preSharedKey = "\"" + password + "\""
+            "wpa3", "wpa2", "wpa" -> conf.preSharedKey = "\"" + password.replace("\"", "") + "\""
             "wep" -> {
-                conf.wepKeys[0] = "\"" + password + "\""
+                conf.wepKeys[0] = "\"" + password.replace("\"", "") + "\""
                 conf.wepTxKeyIndex = 0
                 conf.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
                 conf.allowedGroupCiphers.set(WifiConfiguration.GroupCipher.WEP40)

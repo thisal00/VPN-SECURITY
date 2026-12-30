@@ -14,6 +14,7 @@ import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart' as lat_lng;
 import 'package:permission_handler/permission_handler.dart';
 
+import 'security_utils.dart';
 import 'ui/cyber_theme.dart';
 
 enum TowerLocationSource { database, unmapped }
@@ -1659,10 +1660,11 @@ class _CellularTrackerScreenState extends State<CellularTrackerScreen> {
                       final txt = t.hasCoordinates
                           ? '${t.latitude},${t.longitude}'
                           : 'MCC:${t.mcc} MNC:${t.mnc} TAC:${t.tac} CID:${t.cid}';
-                      Clipboard.setData(ClipboardData(text: txt));
                       Navigator.pop(ctx);
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text('Copied: $txt')),
+                      SafeClipboard.copySensitive(
+                        context,
+                        text: txt,
+                        label: t.hasCoordinates ? 'Tower GPS' : 'Cell ID',
                       );
                     },
                     icon: const Icon(CupertinoIcons.doc_on_clipboard, size: 16),

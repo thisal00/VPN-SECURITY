@@ -1,7 +1,7 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 
+import 'security_utils.dart';
 import 'ui/cyber_theme.dart';
 import 'vpn_controller.dart';
 
@@ -47,9 +47,10 @@ class SecurityLogsScreen extends StatelessWidget {
                                 final text = logs
                                     .map((e) => '[${e.time.toIso8601String().substring(11, 19)}] ${e.message}')
                                     .join('\n');
-                                Clipboard.setData(ClipboardData(text: text));
-                                ScaffoldMessenger.of(context).showSnackBar(
-                                  const SnackBar(content: Text('Logs copied to clipboard')),
+                                SafeClipboard.copySensitive(
+                                  context,
+                                  text: text,
+                                  label: 'Tunnel Logs',
                                 );
                               },
                         icon: const Icon(CupertinoIcons.doc_on_clipboard, color: CyberColors.cyan, size: 19),
