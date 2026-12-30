@@ -27,10 +27,10 @@
 
 **Secure+ Cyber Shield** combines a Cloudflare WARP WireGuard/AmneziaWG VPN tunnel with on-device RF, Wi-Fi, LAN, and egress diagnostics—built with Flutter, native Android Kotlin (`TelephonyManager`, `WifiManager`, `VpnService`), and hardware-backed key storage.
 
-- **Handshake-Verified VPN**: Generates Curve25519 keys on-device, registers only the public key with Cloudflare WARP, verifies an actual WireGuard handshake (`latestHandshakeEpochMillis > 0`), and fails over across multiple UDP ports (`2408`, `500`, `1701`, `4500`, `894`).
+- **Handshake-Verified VPN**: Generates Curve25519 keys on-device, registers only the public key with Cloudflare WARP, triggers immediate WireGuard handshakes (`latestHandshakeEpochMillis > 0`), verifies `warp=on` via Cloudflare Trace, and fails over across UDP ports (`2408`, `500`, `4500`, `1701`, `894`, `908`, `942`) plus AmneziaWG junk-packet DPI bypass (`Jc=3, Jmin=40, Jmax=70`).
 - **Real Cell Tower Radar**: Queries Android `TelephonyManager` for serving and neighboring cells (`CID`, `TAC`, `PCI`, `ARFCN`, `RSRP`, `RSRQ`, `SINR`, `Timing Advance`), resolves tower coordinates via **BeaconDB** (including multi-tower trilateration) and **OpenCellDB**, draws Timing Advance / path-loss signal rings, and rotates a live hardware-sensor compass toward the tower.
 - **In-App Wi-Fi Audit & Connect**: Audits active Wi-Fi encryption (WPA3/WPA2/WEP/Open), DNS integrity, Evil Twin APs, and `1.1.1.1` TLS certificates—and lets you join nearby Wi-Fi networks directly from inside the app.
-- **4-Layer Spy Cam Radar**: Scans nearby Wi-Fi camera SSIDs / 24+ vendor MAC OUIs, broadcasts **ONVIF WS-Discovery (`3702`) & SSDP (`1900`)** probes, scans `/24` LAN subnets for RTSP/IP-camera ports (`554`, `8554`, `8000`, `37777`, `8080`, `1935`), streams live **hardware EMF magnetometer (`µT`)** anomalies, and tracks signal RSSI proximity.
+- **Multi-Protocol Spy Cam Radar**: Binds directly to Android's Wi-Fi `Network` interface (works even while VPN is active) to scan `/24` LANs for **V380 (`8899`/`5050`)**, **ICSee/XMeye (`34567`/`34569`)**, **Hikvision (`8000`/SADP `37020`)**, **Dahua (`37777`/`37810`)**, **Tapo (`2020`/`8800`)**, **Tuya (`6666`/`6668`)**, **ONVIF (`3702`)**, **SSDP (`1900`)**, **RTSP (`554`/`8554`)**, and HTTP banners, alongside Wi-Fi SSID/OUI detection, a live **EMF magnetometer (`µT`)**, and RSSI proximity tracking.
 - **HTTPS Egress & WARP Verification**: Confirms `warp=on` directly with Cloudflare Trace (`https://1.1.1.1/cdn-cgi/trace`) alongside ISP, ASN, edge datacenter (`colo`), and TLS round-trip latency.
 
 ---
@@ -116,3 +116,5 @@ flutter install --release
 ## License
 
 Licensed under the [MIT License](LICENSE) — Copyright (c) 2026 **Thisal Chathnuka**.
+
+Built by [@thisal00](https://github.com/thisal00).
