@@ -9,6 +9,7 @@
 [![Protocol](https://img.shields.io/badge/Tunnel-WireGuard%20%2F%20AmneziaWG-00D4FF)](#architecture)
 [![Platform](https://img.shields.io/badge/Android-API%2024%2B-3DDC84?logo=android)](#getting-started)
 [![Security](https://img.shields.io/badge/Cross--App%20Isolation-FLAG__SECURE%20%2B%20Keystore-10B981)](SECURITY.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 </div>
 
@@ -111,3 +112,7 @@ flutter install --release
 - `flutter analyze` — 0 issues across the entire workspace
 - `flutter test` — 13/13 unit & widget tests passing
 - `flutter build apk --release` — release APK compiled (`build/app/outputs/flutter-apk/app-release.apk`)
+
+## License
+
+Licensed under the [MIT License](LICENSE) — Copyright (c) 2026 **Thisal Chathnuka**.
