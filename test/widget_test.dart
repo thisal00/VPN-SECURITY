@@ -12,7 +12,7 @@ void main() {
   group('WarpConfig', () {
     const validKey = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='; // 44-char base64
 
-    test('builds dual-stack wg-quick config with selected DNS mode', () {
+    test('builds dual-stack wg-quick config when includeV6 is enabled', () {
       final cfg = WarpConfig.fromMap({
         'private_key': validKey,
         'peer_public_key': WarpConfig.warpPeerPublicKey,
@@ -21,27 +21,29 @@ void main() {
       });
 
       expect(cfg.isValid, isTrue);
-      final quick = cfg.generateWgQuickConfig(dnsMode: 'family');
+      final quick = cfg.generateWgQuickConfig(dnsMode: 'family', includeV6: true);
       expect(quick, contains('PrivateKey = $validKey'));
       expect(quick, contains('Address = 172.16.0.5/32, 2606:4700:110::5/128'));
-      expect(quick, contains('DNS = 1.1.1.3, 1.0.0.3'));
+      expect(quick, contains('DNS = 1.1.1.3, 1.0.0.3, 2606:4700:4700::1113'));
       expect(quick, contains('AllowedIPs = 0.0.0.0/0, ::/0'));
+      expect(quick, isNot(contains('Jc =')));
     });
 
-    test('builds IPv4-only config and switches failover endpoints cleanly', () {
+    test('builds IPv4-only config by default and supports DPI bypass junk packets', () {
       final cfg = WarpConfig.fromMap({
         'private_key': validKey,
         'peer_public_key': WarpConfig.warpPeerPublicKey,
         'local_ipv4': '172.16.0.9',
-        'local_ipv6': '',
+        'local_ipv6': '2606:4700:110::9',
       }).withEndpoint('162.159.192.1:4500');
 
       expect(cfg.endpointHost, '162.159.192.1');
-      final quick = cfg.generateWgQuickConfig(dnsMode: 'malware');
-      expect(quick, contains('Address = 172.16.0.9/32'));
+      final quick = cfg.generateWgQuickConfig(dnsMode: 'malware', dpiBypass: true);
+      expect(quick, contains('Address = 172.16.0.9/32\n'));
       expect(quick, contains('AllowedIPs = 0.0.0.0/0\n'));
       expect(quick, contains('Endpoint = 162.159.192.1:4500'));
       expect(quick, contains('DNS = 1.1.1.2, 1.0.0.2'));
+      expect(quick, contains('Jc = 3\nJmin = 40\nJmax = 70'));
     });
 
     test('dnsServers returns expected resolvers for all modes', () {

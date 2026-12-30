@@ -16,11 +16,8 @@ class WarpRegistration {
 
 /// Cloudflare WARP consumer registration.
 ///
-/// BUG FIXED: the old implementation sent the *private* key to Cloudflare as
-/// the device key. Cloudflare then expected handshakes signed with a key pair
-/// whose public half was our private key, so every handshake was silently
-/// dropped and the VPN never passed traffic. We now generate a real Curve25519
-/// key pair natively and register the *public* key.
+/// Generates a real Curve25519 key pair natively via AmneziaWG and registers
+/// only the *public* key with Cloudflare.
 class WarpApi {
   static const _channel = MethodChannel('billion.group.wireguard_flutter/wgcontrol');
   static const String _regUrl = 'https://api.cloudflareclient.com/v0a2158/reg';
@@ -73,13 +70,20 @@ class WarpApi {
           final cfg = data['config'] as Map<String, dynamic>;
           final peer = (cfg['peers'] as List).first as Map<String, dynamic>;
           final addrs = cfg['interface']['addresses'] as Map<String, dynamic>;
+
+          // Prefer numeric v4 endpoint with port 2408 (v4 often arrives as "ip:0")
+          final epMap = (peer['endpoint'] as Map<String, dynamic>?) ?? const {};
+          final rawV4 = (epMap['v4'] ?? '').toString().split(':').first;
+          final rawHost = (epMap['host'] ?? '').toString();
+          final resolvedEp = rawV4.isNotEmpty ? '$rawV4:2408' : rawHost;
+
           return WarpRegistration.ok({
             'private_key': keyPair['private_key']!,
             'public_key': keyPair['public_key']!,
             'peer_public_key': (peer['public_key'] ?? '').toString(),
             'local_ipv4': (addrs['v4'] ?? '').toString(),
             'local_ipv6': (addrs['v6'] ?? '').toString(),
-            'endpoint': (peer['endpoint']?['host'] ?? '').toString(),
+            'endpoint': resolvedEp,
             'device_id': (data['id'] ?? '').toString(),
             'token': (data['token'] ?? '').toString(),
           });

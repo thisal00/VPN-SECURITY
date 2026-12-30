@@ -9,17 +9,19 @@ class WarpConfig {
   /// Cloudflare WARP peer public key (identical for every WARP account).
   static const String warpPeerPublicKey = 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
 
-  /// Anycast WARP endpoints. Several UDP ports are tried because some ISPs /
-  /// mobile carriers block 2408.
+  /// Anycast WARP endpoints & alternate UDP ports (Cloudflare WARP accepts
+  /// WireGuard on multiple ports when ISPs throttle or block UDP 2408).
   static const List<String> failoverEndpoints = [
     '162.159.192.1:2408',
     '162.159.193.1:2408',
     '162.159.195.1:2408',
     '162.159.192.1:500',
-    '162.159.192.1:1701',
     '162.159.192.1:4500',
+    '162.159.192.1:1701',
     '162.159.193.1:4500',
     '162.159.192.1:894',
+    '162.159.192.1:908',
+    '162.159.192.1:942',
   ];
 
   static const int mtu = 1280;
@@ -61,7 +63,11 @@ class WarpConfig {
 
   static String _cleanEndpoint(String raw) {
     final s = _sanitize(raw);
-    return _endpointRegex.hasMatch(s) ? s : failoverEndpoints.first;
+    if (!_endpointRegex.hasMatch(s)) return failoverEndpoints.first;
+    final parts = s.split(':');
+    final port = int.tryParse(parts.last) ?? 0;
+    if (port <= 0 || port > 65535) return '${parts.first}:2408';
+    return s;
   }
 
   WarpConfig withEndpoint(String newEndpoint) => WarpConfig(
@@ -75,12 +81,16 @@ class WarpConfig {
   factory WarpConfig.fromMap(Map<String, String> keys) {
     final priv = _sanitize(keys['private_key'] ?? '');
     final pk = _sanitize(keys['peer_public_key'] ?? '');
+    final rawEp = _sanitize(keys['endpoint'] ?? '');
+    final ep = rawEp.isNotEmpty
+        ? _cleanEndpoint(rawEp.contains(':') ? rawEp : '$rawEp:2408')
+        : failoverEndpoints.first;
     return WarpConfig(
       privateKey: priv,
       peerPublicKey: pk.isNotEmpty ? pk : warpPeerPublicKey,
       ipv4: _cleanIpv4(keys['local_ipv4'] ?? ''),
       ipv6: _cleanIpv6(keys['local_ipv6'] ?? ''),
-      endpoint: failoverEndpoints.first,
+      endpoint: ep,
     );
   }
 
@@ -92,7 +102,7 @@ class WarpConfig {
   String get endpointHost => endpoint.split(':').first;
 
   /// Cloudflare resolvers for each DNS mode chosen in Settings.
-  static List<String> dnsServers(String mode, {bool includeV6 = true}) {
+  static List<String> dnsServers(String mode, {bool includeV6 = false}) {
     switch (mode) {
       case 'family':
         return ['1.1.1.3', '1.0.0.3', if (includeV6) ...['2606:4700:4700::1113', '2606:4700:4700::1003']];
@@ -104,28 +114,30 @@ class WarpConfig {
     }
   }
 
-  /// wg-quick config. Jc/S/H values are the "no obfuscation" AmneziaWG
-  /// defaults, which makes the tunnel wire-compatible with plain WireGuard
-  /// (required by Cloudflare WARP).
-  String generateWgQuickConfig({String dnsMode = 'malware'}) {
-    final hasV6 = ipv6.isNotEmpty;
-    final address = hasV6 ? '$ipv4/32, $ipv6/128' : '$ipv4/32';
-    final allowed = hasV6 ? '0.0.0.0/0, ::/0' : '0.0.0.0/0';
-    final dns = dnsServers(dnsMode, includeV6: hasV6).join(', ');
+  /// Generates a clean wg-quick config.
+  ///
+  /// By default (`dpiBypass = false`, `includeV6 = false`), produces pure standard
+  /// WireGuard IPv4 routing with no `Jc`/`S1`/`H1` overrides—ensuring maximum
+  /// compatibility with Cloudflare WARP and IPv4-only mobile carriers.
+  /// When `dpiBypass = true`, prepends harmless AmneziaWG junk UDP packets
+  /// (`Jc=3, Jmin=40, Jmax=70`) to evade packet-size DPI without altering the
+  /// WireGuard handshake headers.
+  String generateWgQuickConfig({
+    String dnsMode = 'malware',
+    bool includeV6 = false,
+    bool dpiBypass = false,
+  }) {
+    final useV6 = includeV6 && ipv6.isNotEmpty;
+    final address = useV6 ? '$ipv4/32, $ipv6/128' : '$ipv4/32';
+    final allowed = useV6 ? '0.0.0.0/0, ::/0' : '0.0.0.0/0';
+    final dns = dnsServers(dnsMode, includeV6: useV6).join(', ');
+    final awgJunk = dpiBypass ? '\nJc = 3\nJmin = 40\nJmax = 70' : '';
+
     return '''[Interface]
 PrivateKey = $privateKey
 Address = $address
 DNS = $dns
-MTU = $mtu
-Jc = 0
-Jmin = 0
-Jmax = 0
-S1 = 0
-S2 = 0
-H1 = 1
-H2 = 2
-H3 = 3
-H4 = 4
+MTU = $mtu$awgJunk
 
 [Peer]
 PublicKey = $peerPublicKey

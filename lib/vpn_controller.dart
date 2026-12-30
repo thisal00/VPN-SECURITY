@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
 import 'package:wireguard_flutter/wireguard_flutter.dart';
 
 import 'warp_api.dart';
@@ -20,12 +21,12 @@ class LogEntry {
 
 enum LogLevel { info, success, warn, error }
 
-/// Single source of truth for the VPN tunnel. UI widgets listen to it.
+/// Single source of truth for the VPN tunnel.
 ///
-/// A connection is only reported as "connected" once a real WireGuard
-/// handshake with Cloudflare has been observed (latest-handshake timestamp
-/// from the native backend). If no handshake arrives the next endpoint/port is
-/// tried automatically.
+/// Forces an initial packet through the tunnel so AmneziaWG/WireGuard fires a
+/// handshake immediately, waits for handshake/RX confirmation, falls back to
+/// alternate UDP ports and AmneziaWG junk-packet DPI bypass if needed, and
+/// verifies `warp=on` via `https://1.1.1.1/cdn-cgi/trace`.
 class VpnController extends ChangeNotifier {
   VpnController._();
   static final VpnController instance = VpnController._();
@@ -89,7 +90,6 @@ class VpnController extends ChangeNotifier {
         log('No WARP identity yet – one will be created on first connect');
       }
       _stageSub = _wg.vpnStageSnapshot.listen(_onNativeStage, onError: (_) {});
-      // Sync with a tunnel that may already be running
       await _wg.refreshStage();
       final stage = await _wg.stage();
       if (stage == VpnStage.connected) {
@@ -109,7 +109,6 @@ class VpnController extends ChangeNotifier {
   }
 
   void _onNativeStage(VpnStage stage) {
-    // Tunnel was torn down outside the app (another VPN app, system settings…)
     if (stage == VpnStage.disconnected && state == VpnState.connected) {
       log('Tunnel stopped by the system', LogLevel.warn);
       _stopStats();
@@ -129,8 +128,7 @@ class VpnController extends ChangeNotifier {
     }
     await WarpStorage.saveKeys(reg.keys!);
     config = WarpConfig.fromMap(reg.keys!);
-    log('Device registered (IPv4 ${config!.ipv4}${config!.ipv6.isNotEmpty ? ', IPv6 enabled' : ''})',
-        LogLevel.success);
+    log('Device registered (IPv4 ${config!.ipv4}, endpoint ${config!.endpoint})', LogLevel.success);
     return true;
   }
 
@@ -138,7 +136,7 @@ class VpnController extends ChangeNotifier {
     try {
       final ok = await _channel.invokeMethod<bool>('requestPermission');
       return ok == true;
-    } catch (e) {
+    } catch (_) {
       return false;
     }
   }
@@ -182,20 +180,37 @@ class VpnController extends ChangeNotifier {
       ...WarpConfig.failoverEndpoints.where((e) => e != config!.endpoint),
     ];
 
-    for (final ep in endpoints) {
+    // Pass 1: Standard WireGuard across all WARP anycast endpoints/ports.
+    // Pass 2: AmneziaWG junk-packet DPI bypass on top ports if Pass 1 was blocked.
+    final attempts = <(String ep, bool dpiBypass)>[
+      for (final ep in endpoints) (ep, false),
+      for (final ep in endpoints.take(4)) (ep, true),
+    ];
+
+    for (final attempt in attempts) {
       if (_connectCancelled) break;
+      final ep = attempt.$1;
+      final dpi = attempt.$2;
       final cfg = config!.withEndpoint(ep);
-      log('Trying $ep …');
+      log(dpi ? 'Trying $ep (DPI junk-packet mode)…' : 'Trying $ep …');
+
       try {
         await _wg.startVpn(
           serverAddress: ep,
-          wgQuickConfig: cfg.generateWgQuickConfig(dnsMode: dnsMode),
+          wgQuickConfig: cfg.generateWgQuickConfig(dnsMode: dnsMode, dpiBypass: dpi),
           providerBundleIdentifier: 'com.warpshield.vpn.WireGuardExtension',
         );
       } catch (e) {
         log('Tunnel start failed on $ep: ${_short(e)}', LogLevel.warn);
+        try {
+          await _wg.stopVpn();
+        } catch (_) {}
+        await Future.delayed(const Duration(milliseconds: 250));
         continue;
       }
+
+      // Send an outbound TCP SYN inside the tunnel to force immediate WireGuard handshake
+      unawaited(_nudgeTunnelTraffic());
 
       final hs = await _waitForHandshake(const Duration(seconds: 6));
       if (hs > 0) {
@@ -206,13 +221,16 @@ class VpnController extends ChangeNotifier {
         log('Handshake confirmed with Cloudflare via $ep', LogLevel.success);
         _set(VpnState.connected);
         _startStats();
+        unawaited(_verifyWarpTrace());
         measurePing();
         return;
       }
-      log('No handshake from $ep (port blocked?)', LogLevel.warn);
+
+      log('No handshake response from $ep', LogLevel.warn);
       try {
         await _wg.stopVpn();
       } catch (_) {}
+      await Future.delayed(const Duration(milliseconds: 250));
     }
 
     try {
@@ -223,20 +241,58 @@ class VpnController extends ChangeNotifier {
       _set(VpnState.disconnected);
       return;
     }
-    lastError = 'Could not reach any Cloudflare endpoint. Your network may block WireGuard (UDP).';
+    lastError = 'No WireGuard handshake received. Check internet or try another network (ISP may block UDP).';
     log(lastError!, LogLevel.error);
     _set(VpnState.error);
     _resetErrorLater();
   }
 
+  /// Sends a lightweight packet through the tunnel so WireGuard initiates
+  /// a handshake immediately rather than waiting for background traffic.
+  Future<void> _nudgeTunnelTraffic() async {
+    await Future.delayed(const Duration(milliseconds: 350));
+    try {
+      final s = await Socket.connect('1.1.1.1', 443, timeout: const Duration(seconds: 4));
+      s.destroy();
+    } catch (_) {}
+  }
+
+  Future<void> _verifyWarpTrace() async {
+    try {
+      final res = await http
+          .get(Uri.parse('https://1.1.1.1/cdn-cgi/trace'))
+          .timeout(const Duration(seconds: 5));
+      if (res.statusCode == 200) {
+        String warp = '', colo = '';
+        for (final line in res.body.split('\n')) {
+          if (line.startsWith('warp=')) warp = line.substring(5).trim();
+          if (line.startsWith('colo=')) colo = line.substring(5).trim();
+        }
+        if (warp.isNotEmpty) {
+          log(
+            'Cloudflare Trace: warp=$warp${colo.isNotEmpty ? ' • edge=$colo' : ''}',
+            warp == 'on' || warp == 'plus' ? LogLevel.success : LogLevel.warn,
+          );
+        }
+      }
+    } catch (_) {}
+  }
+
   Future<int> _waitForHandshake(Duration timeout) async {
     final end = DateTime.now().add(timeout);
+    bool reNudged = false;
     while (DateTime.now().isBefore(end)) {
       if (_connectCancelled) return 0;
-      await Future.delayed(const Duration(milliseconds: 400));
+      await Future.delayed(const Duration(milliseconds: 450));
       final s = await _tunnelStats();
       final hs = (s['handshake'] as num?)?.toInt() ?? 0;
+      final rx = (s['rx'] as num?)?.toInt() ?? 0;
       if (hs > 0) return hs;
+      if (rx > 0) return DateTime.now().millisecondsSinceEpoch;
+      if (!reNudged && DateTime.now().difference(end).inMilliseconds > -3000) {
+        reNudged = true;
+        unawaited(_nudgeTunnelTraffic());
+      }
     }
     return 0;
   }
@@ -264,7 +320,6 @@ class VpnController extends ChangeNotifier {
     measurePing();
   }
 
-  /// Applies new settings (e.g. DNS mode) by reconnecting.
   Future<void> reconnect() async {
     if (!isConnected) return;
     log('Re-connecting to apply new settings…');
@@ -280,7 +335,7 @@ class VpnController extends ChangeNotifier {
   }
 
   void _resetErrorLater() {
-    Future.delayed(const Duration(seconds: 3), () {
+    Future.delayed(const Duration(seconds: 4), () {
       if (state == VpnState.error) _set(VpnState.disconnected);
     });
   }
@@ -361,7 +416,7 @@ class VpnController extends ChangeNotifier {
 
   String _short(Object e) {
     final s = e.toString().replaceAll('PlatformException', '').trim();
-    return s.length > 120 ? '${s.substring(0, 120)}…' : s;
+    return s.length > 140 ? '${s.substring(0, 140)}…' : s;
   }
 
   @override
