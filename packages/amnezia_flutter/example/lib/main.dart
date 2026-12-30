@@ -32,12 +32,12 @@ class _MyAppState extends State<MyApp> {
   void initState() {
     super.initState();
     wireguard.vpnStageSnapshot.listen((event) {
-      debugPrint("status changed $event");
+      debugPrint('status changed $event');
       if (mounted) {
         ScaffoldMessenger.of(context).clearSnackBars();
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('status changed: $event'),
-        ));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('status changed: $event')),
+        );
       }
     });
     name = 'my_wg_vpn';
@@ -46,21 +46,21 @@ class _MyAppState extends State<MyApp> {
   Future<void> initialize() async {
     try {
       await wireguard.initialize(interfaceName: name);
-      debugPrint("initialize success $name");
+      debugPrint('initialize success $name');
     } catch (error, stack) {
-      debugPrint("failed to initialize: $error\n$stack");
+      debugPrint('failed to initialize: $error\n$stack');
     }
   }
 
   void startVpn() async {
     try {
       await wireguard.startVpn(
-        serverAddress: '167.235.55.239:51820',
+        serverAddress: 'example.invalid:51820',
         wgQuickConfig: conf,
         providerBundleIdentifier: 'com.billion.wireguardvpn.WGExtension',
       );
     } catch (error, stack) {
-      debugPrint("failed to start $error\n$stack");
+      debugPrint('failed to start $error\n$stack');
     }
   }
 
@@ -73,16 +73,23 @@ class _MyAppState extends State<MyApp> {
   }
 
   void getStatus() async {
-    debugPrint("getting stage");
+    debugPrint('getting stage');
     final stage = await wireguard.stage();
-    debugPrint("stage: $stage");
+    debugPrint('stage: $stage');
 
     if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text('stage: $stage'),
-      ));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('stage: $stage')),
+      );
     }
   }
+
+  ButtonStyle _btnStyle() => ButtonStyle(
+        minimumSize: WidgetStateProperty.all<Size>(const Size(120, 50)),
+        padding: WidgetStateProperty.all(const EdgeInsets.fromLTRB(20, 15, 20, 15)),
+        backgroundColor: WidgetStateProperty.all<Color>(Colors.blueAccent),
+        overlayColor: WidgetStateProperty.all<Color>(Colors.white.withValues(alpha: 0.1)),
+      );
 
   @override
   Widget build(BuildContext context) {
@@ -91,75 +98,30 @@ class _MyAppState extends State<MyApp> {
       padding: const EdgeInsets.all(16),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
-        crossAxisAlignment: CrossAxisAlignment.center,
         children: [
           const SizedBox(height: 20),
           TextButton(
             onPressed: initialize,
-            style: ButtonStyle(
-                minimumSize:
-                    MaterialStateProperty.all<Size>(const Size(100, 50)),
-                padding: MaterialStateProperty.all(
-                    const EdgeInsets.fromLTRB(20, 15, 20, 15)),
-                backgroundColor:
-                    MaterialStateProperty.all<Color>(Colors.blueAccent),
-                overlayColor: MaterialStateProperty.all<Color>(
-                    Colors.white.withOpacity(0.1))),
-            child: const Text(
-              'initialize',
-              style: TextStyle(color: Colors.white),
-            ),
+            style: _btnStyle(),
+            child: const Text('initialize', style: TextStyle(color: Colors.white)),
           ),
           const SizedBox(height: 20),
           TextButton(
             onPressed: startVpn,
-            style: ButtonStyle(
-                minimumSize:
-                    MaterialStateProperty.all<Size>(const Size(100, 50)),
-                padding: MaterialStateProperty.all(
-                    const EdgeInsets.fromLTRB(20, 15, 20, 15)),
-                backgroundColor:
-                    MaterialStateProperty.all<Color>(Colors.blueAccent),
-                overlayColor: MaterialStateProperty.all<Color>(
-                    Colors.white.withOpacity(0.1))),
-            child: const Text(
-              'Connect',
-              style: TextStyle(color: Colors.white),
-            ),
+            style: _btnStyle(),
+            child: const Text('Connect', style: TextStyle(color: Colors.white)),
           ),
           const SizedBox(height: 20),
           TextButton(
             onPressed: disconnect,
-            style: ButtonStyle(
-                minimumSize:
-                    MaterialStateProperty.all<Size>(const Size(100, 50)),
-                padding: MaterialStateProperty.all(
-                    const EdgeInsets.fromLTRB(20, 15, 20, 15)),
-                backgroundColor:
-                    MaterialStateProperty.all<Color>(Colors.blueAccent),
-                overlayColor: MaterialStateProperty.all<Color>(
-                    Colors.white.withOpacity(0.1))),
-            child: const Text(
-              'Disconnect',
-              style: TextStyle(color: Colors.white),
-            ),
+            style: _btnStyle(),
+            child: const Text('Disconnect', style: TextStyle(color: Colors.white)),
           ),
           const SizedBox(height: 20),
           TextButton(
             onPressed: getStatus,
-            style: ButtonStyle(
-                minimumSize:
-                    MaterialStateProperty.all<Size>(const Size(100, 50)),
-                padding: MaterialStateProperty.all(
-                    const EdgeInsets.fromLTRB(20, 15, 20, 15)),
-                backgroundColor:
-                    MaterialStateProperty.all<Color>(Colors.blueAccent),
-                overlayColor: MaterialStateProperty.all<Color>(
-                    Colors.white.withOpacity(0.1))),
-            child: const Text(
-              'Get status',
-              style: TextStyle(color: Colors.white),
-            ),
+            style: _btnStyle(),
+            child: const Text('Get status', style: TextStyle(color: Colors.white)),
           ),
         ],
       ),
@@ -168,14 +130,12 @@ class _MyAppState extends State<MyApp> {
 }
 
 const String conf = '''[Interface]
-PrivateKey = 0IZmHsxiNQ54TsUs0EQ71JNsa5f70zVf1LmDvON1CXc=
+PrivateKey = <YOUR_CLIENT_PRIVATE_KEY>
 Address = 10.8.0.4/32
 DNS = 1.1.1.1
 
-
 [Peer]
-PublicKey = 6uZg6T0J1bHuEmdqPx8OmxQ2ebBJ8TnVpnCdV8jHliQ=
-PresharedKey = As6JiXcYcqwjSHxSOrmQT13uGVlBG90uXZWmtaezZVs=
+PublicKey = <SERVER_PUBLIC_KEY>
 AllowedIPs = 0.0.0.0/0, ::/0
-PersistentKeepalive = 0
-Endpoint = 38.180.13.85:51820''';
+PersistentKeepalive = 25
+Endpoint = example.invalid:51820''';
