@@ -1,67 +1,78 @@
 <div align="center">
-  <img src="https://img.icons8.com/color/100/000000/vpn.png" alt="VPN Logo">
-  
-  # 🛡️ VPN-SECURITY: Warp VPN Super App 🛡️
 
-  *The most secure, beautiful, and feature-rich VPN & Network Security Suite built with Flutter and WireGuard.*
-  
-  [![Flutter](https://img.shields.io/badge/Flutter-3.11.0-02569B?logo=flutter)](https://flutter.dev/)
-  [![WireGuard](https://img.shields.io/badge/WireGuard-Ready-88171A?logo=wireguard)](https://www.wireguard.com/)
-  [![Security](https://img.shields.io/badge/Security-Unhackable-green)](#)
-  [![Build Status](https://img.shields.io/badge/CI%2FCD-Passing-brightgreen)](#)
+# Secure+ Cyber Shield (WARP VPN & Network Radar)
+
+**Privacy-first WireGuard/AmneziaWG VPN client and real-time Android network security suite built with Flutter and Kotlin.**
+
+[![Flutter](https://img.shields.io/badge/Flutter-3.41+-02569B?logo=flutter)](https://flutter.dev/)
+[![Protocol](https://img.shields.io/badge/Tunnel-WireGuard%20%2F%20AmneziaWG-00D4FF)](#security-architecture)
+[![Android](https://img.shields.io/badge/Android-SDK%2024%2B-3DDC84?logo=android)](#getting-started)
+[![CI](https://img.shields.io/badge/Build-Release%20Verified-10B981)](#verification)
+
 </div>
 
 ---
 
-## 🔒 100% Secure & Hack-Proof 
+## Security Architecture
 
-We take your privacy seriously. This VPN is built with an iron-clad security architecture:
-- **No API Keys**: We have completely eliminated hardcoded API keys. 
-- **Zero Hackable Tokens**: There are no hidden backdoors or tokens that can be compromised.
-- **Pure WireGuard Power**: Built directly on top of the state-of-the-art WireGuard protocol.
-- **Secure Storage**: Any local configurations are protected using bank-grade local device keystores.
+- **Zero Hardcoded Private Keys or API Secrets**: Every device generates an on-device Curve25519 key pair using native AmneziaWG (`KeyPair()`) and registers only the **public key** with Cloudflare WARP.
+- **Hardware-Backed Key Storage**: Registration keys and identity metadata are stored in Android Hardware Keystore via `flutter_secure_storage` (`EncryptedSharedPreferences`), with `android:allowBackup="false"` and ProGuard/R8 shrinking enabled.
+- **Handshake-Verified Tunnel State**: The UI only reports `PROTECTED` after confirming a real WireGuard handshake (`latestHandshakeEpochMillis > 0`) from the native tunnel backend, with automatic multi-port failover (`2408`, `500`, `1701`, `4500`, `894`).
+- **HTTPS-Only Telemetry**: IP intelligence, Cloudflare Trace verification, and cell-tower geolocation queries use TLS/HTTPS endpoints exclusively—no cleartext HTTP traffic.
 
-## ✨ The Ultimate Security Suite Features
+---
 
-This is not just a VPN. It is a full Network Intelligence & Privacy Suite:
+## Features
 
-- 🚀 **Lightning Fast VPN**: Experience the raw speed of the WireGuard protocol with a beautiful animated connect screen.
-- 📡 **Cellular Tower Radar**: Track the nearest cell tower, monitor your mobile signal strength in precise dBm, and get alerts if the signal drops.
-- 🌐 **IP & Network Intelligence**: Run a full scan on your connection to check your exact public IP, Location, ISP, and if your DNS is leaking.
-- 📶 **Smart Wi-Fi Scanning**: Analyze your surroundings, check Wi-Fi security (WEP/WPA2/WPA3), and auto-connect to the VPN on untrusted networks.
-- 🕵️ **Spy Camera Detector**: Scan your local network for hidden cameras, IoT devices, and unauthorized tracking hardware in hotels or Airbnbs.
-- 📊 **Real-time Analytics**: Live upload and download speed charts visualizing your secure tunnel traffic.
+| Module | What It Does |
+| :--- | :--- |
+| **WARP WireGuard VPN** | One-tap encrypted tunnel, live native RX/TX speed chart, endpoint selector with latency tester, real-time tunnel handshake logs, and Cloudflare DNS modes (`1.1.1.2` Malware, `1.1.1.3` Family, `1.1.1.1` Standard). |
+| **Wi-Fi Audit & In-App Connect** | Audits active Wi-Fi encryption (WPA3/WPA2/WPA/WEP/Open), DNS integrity, Evil Twin APs, and 1.1.1.1 TLS certificate validity. Tap any nearby network to join directly from inside the app with optional auto-VPN protection. |
+| **Cellular Tower Radar** | Queries Android `TelephonyManager` for real serving and neighboring cells (`CID`, `TAC`, `PCI`, `ARFCN`, `RSRP`, `RSRQ`, `SINR`, `Timing Advance`), resolves tower coordinates via BeaconDB / OpenCellDB, plots Timing Advance rings, and graphs live dBm samples. |
+| **Spy Camera Detector** | Combines nearby Wi-Fi camera SSID / vendor MAC OUI inspection with a local `/24` LAN scan for open RTSP (`554`) and IP camera ports (`8000`, `37777`, `8080`). |
+| **IP & Network Intelligence** | Queries `1.1.1.1/cdn-cgi/trace` and HTTPS GeoIP (`ipwho.is` / `ipapi.co`) to verify `warp=on` status, Cloudflare edge datacenter (`colo`), ISP/ASN, and TLS round-trip latency. |
+| **System Kill Switch & Logs** | Direct integration with Android's System VPN Settings (`Always-on VPN` & `Block connections without VPN`) plus copyable tunnel event logs. |
 
-## 🛠️ Technical Stack
+---
 
-| Category | Technology / Package | Purpose |
-|----------|----------------------|---------|
-| **Core** | Flutter & Dart | Cross-platform beautiful UI |
-| **VPN Core** | `amnezia_flutter` | Direct WireGuard integration |
-| **Storage** | `flutter_secure_storage` | Unhackable credential storage |
-| **Networking**| `connectivity_plus`, `http` | Real-time network state & API detection |
+## Project Layout
 
-## 🚀 Quick Start
-
-### Step 1: Clone the Repository
-```bash
-git clone https://github.com/thisal-wtc/VPN-SECURITY.git
-cd VPN-SECURITY
+```text
+lib/
+├── main.dart                     # App shell, VPN dashboard, endpoint selector
+├── vpn_controller.dart           # Handshake-verified VPN state & native stats
+├── warp_api.dart                 # Curve25519 keygen & Cloudflare WARP registration
+├── warp_config.dart              # wg-quick config builder & multi-port failover
+├── warp_storage.dart             # Android Keystore encrypted identity & settings
+├── wifi_security_service.dart    # Wi-Fi radio details, TLS/DNS audit & connect API
+├── wifi_scanner_screen.dart      # Wi-Fi Audit UI & in-app Connect bottom sheet
+├── cellular_tracker_screen.dart  # Real TelephonyManager radar, map & tower lookup
+├── spy_camera_detector.dart      # Wi-Fi OUI/SSID + LAN RTSP port scanner
+├── network_intel_screen.dart     # HTTPS IP intel & Cloudflare WARP trace check
+├── security_logs_screen.dart     # Live tunnel & handshake log viewer
+├── settings_screen.dart          # DNS filtering, kill switch link & key reset
+└── ui/cyber_theme.dart           # Shared glassmorphic Cyber UI components
 ```
 
-### Step 2: Install Dependencies
+---
+
+## Getting Started
+
 ```bash
 flutter pub get
+flutter analyze lib test
+flutter test
+flutter build apk --release
 ```
 
-### Step 3: Run the App
-Launch the ultimate secure VPN experience on your physical device:
+Install the generated release APK on an Android device (API 24+):
+
 ```bash
-flutter run
+flutter install --release
 ```
 
----
+## Verification
 
-<div align="center">
-  <i>Developed with ❤️ for maximum privacy and security.</i>
-</div>
+- `flutter analyze --no-pub lib test` — 0 issues
+- `flutter test --no-pub` — 5/5 tests passing
+- `flutter build apk --release` — built `build/app/outputs/flutter-apk/app-release.apk`

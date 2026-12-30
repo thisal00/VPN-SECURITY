@@ -21,3 +21,4 @@
 -repackageclasses 'billion.shield.internal'
 -allowaccessmodification
 -dontwarn org.amnezia.awg.**
+-dontwarn com.google.android.play.core.**

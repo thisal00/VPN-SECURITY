@@ -1,12 +1,17 @@
-import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart';
-import 'package:flutter_animate/flutter_animate.dart';
 import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 import 'package:http/http.dart' as http;
+
+import 'ui/cyber_theme.dart';
 
 class NetworkIntelScreen extends StatefulWidget {
   final bool isVpnConnected;
-  
+
   const NetworkIntelScreen({super.key, required this.isVpnConnected});
 
   @override
@@ -15,24 +20,34 @@ class NetworkIntelScreen extends StatefulWidget {
 
 class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
   bool _isLoading = true;
-  Map<String, dynamic>? _ipData;
   bool _hasError = false;
+
+  String _ip = '';
+  String _isp = '';
+  String _asn = '';
+  String _city = '';
+  String _country = '';
+  String _timezone = '';
+  String _cfColo = '';
+  String _warpTrace = '';
+  String _tlsProto = '';
+  int? _edgeLatencyMs;
 
   @override
   void initState() {
     super.initState();
-    _fetchIpData();
+    _fetchAll();
   }
 
   @override
   void didUpdateWidget(NetworkIntelScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.isVpnConnected != widget.isVpnConnected) {
-      _fetchIpData();
+      _fetchAll();
     }
   }
 
-  Future<void> _fetchIpData() async {
+  Future<void> _fetchAll() async {
     if (!mounted) return;
     setState(() {
       _isLoading = true;
@@ -40,18 +55,15 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
     });
 
     try {
-      final response = await http.get(Uri.parse('http://ip-api.com/json/')).timeout(const Duration(seconds: 10));
-      if (response.statusCode == 200) {
-        if (mounted) {
-          setState(() {
-            _ipData = json.decode(response.body);
-            _isLoading = false;
-          });
-        }
-      } else {
-        throw Exception('Failed to load IP data');
-      }
-    } catch (e) {
+      await Future.wait([
+        _fetchCloudflareTrace(),
+        _fetchGeoIp(),
+        _measureEdgeTlsLatency(),
+      ]);
+      if (!mounted) return;
+      if (_ip.isEmpty) throw Exception('No IP data');
+      setState(() => _isLoading = false);
+    } catch (_) {
       if (mounted) {
         setState(() {
           _hasError = true;
@@ -61,29 +73,108 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
     }
   }
 
+  /// Queries Cloudflare's own HTTPS trace endpoint to prove whether traffic
+  /// actually traverses WARP (`warp=on` / `warp=plus`).
+  Future<void> _fetchCloudflareTrace() async {
+    try {
+      final res = await http
+          .get(Uri.parse('https://1.1.1.1/cdn-cgi/trace'))
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode == 200) {
+        final kv = <String, String>{};
+        for (final line in res.body.split('\n')) {
+          final idx = line.indexOf('=');
+          if (idx > 0) kv[line.substring(0, idx).trim()] = line.substring(idx + 1).trim();
+        }
+        if ((kv['ip'] ?? '').isNotEmpty) _ip = kv['ip']!;
+        _cfColo = kv['colo'] ?? '';
+        _warpTrace = kv['warp'] ?? '';
+        _tlsProto = kv['tls'] ?? '';
+        if (_country.isEmpty && (kv['loc'] ?? '').isNotEmpty) _country = kv['loc']!;
+      }
+    } catch (_) {}
+  }
+
+  /// Uses HTTPS IP geolocation (Android 9+ blocks cleartext HTTP).
+  Future<void> _fetchGeoIp() async {
+    try {
+      final res = await http.get(Uri.parse('https://ipwho.is/')).timeout(const Duration(seconds: 7));
+      if (res.statusCode == 200) {
+        final d = jsonDecode(res.body) as Map<String, dynamic>;
+        if (d['success'] != false) {
+          _ip = (d['ip'] ?? _ip).toString();
+          final conn = d['connection'] as Map<String, dynamic>?;
+          _isp = (conn?['isp'] ?? conn?['org'] ?? '').toString();
+          _asn = conn?['asn'] != null ? 'AS${conn!['asn']}' : '';
+          _city = (d['city'] ?? '').toString();
+          _country = (d['country'] ?? _country).toString();
+          final tz = d['timezone'] as Map<String, dynamic>?;
+          _timezone = (tz?['id'] ?? '').toString();
+          return;
+        }
+      }
+    } catch (_) {}
+
+    // Fallback HTTPS provider
+    try {
+      final res = await http.get(Uri.parse('https://ipapi.co/json/')).timeout(const Duration(seconds: 7));
+      if (res.statusCode == 200) {
+        final d = jsonDecode(res.body) as Map<String, dynamic>;
+        _ip = (d['ip'] ?? _ip).toString();
+        _isp = (d['org'] ?? '').toString();
+        _asn = (d['asn'] ?? '').toString();
+        _city = (d['city'] ?? '').toString();
+        _country = (d['country_name'] ?? _country).toString();
+        _timezone = (d['timezone'] ?? '').toString();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _measureEdgeTlsLatency() async {
+    try {
+      final sw = Stopwatch()..start();
+      final s = await SecureSocket.connect('1.1.1.1', 443, timeout: const Duration(seconds: 4));
+      sw.stop();
+      s.destroy();
+      _edgeLatencyMs = sw.elapsedMilliseconds;
+    } catch (_) {
+      _edgeLatencyMs = null;
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.transparent,
       body: SafeArea(
         child: RefreshIndicator(
-          onRefresh: _fetchIpData,
-          color: const Color(0xFF00D4FF),
+          onRefresh: _fetchAll,
+          color: CyberColors.cyan,
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 100),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _buildHeader(),
-                const SizedBox(height: 24),
+                CyberScreenHeader(
+                  title: 'IP & Network Intel',
+                  subtitle: 'Verified HTTPS egress & Cloudflare trace',
+                  icon: CupertinoIcons.globe,
+                  actions: [
+                    IconButton(
+                      onPressed: _isLoading ? null : _fetchAll,
+                      icon: const Icon(CupertinoIcons.arrow_clockwise, color: CyberColors.cyan, size: 20),
+                      tooltip: 'Refresh',
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 18),
                 if (_isLoading)
-                  _buildLoadingState()
-                else if (_hasError || _ipData == null)
-                  _buildErrorState()
+                  _buildLoading()
+                else if (_hasError)
+                  _buildError()
                 else
-                  _buildIntelDashboard(),
-                const SizedBox(height: 100), // padding for bottom nav
+                  _buildDashboard(),
               ],
             ),
           ),
@@ -92,224 +183,160 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
     );
   }
 
-  Widget _buildHeader() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        const Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Network Intelligence',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.bold,
-                color: Colors.white,
-                letterSpacing: 0.5,
-              ),
-            ),
-            SizedBox(height: 2),
-            Text(
-              'Real-time IP & Identity Analysis',
-              style: TextStyle(fontSize: 12, color: Color(0xFF9CA3AF)),
-            ),
-          ],
-        ),
-        IconButton(
-          onPressed: _isLoading ? null : _fetchIpData,
-          icon: const Icon(CupertinoIcons.globe, color: Color(0xFF00D4FF), size: 28),
-          tooltip: 'Analyze Network',
-        ),
-      ],
+  Widget _buildLoading() {
+    return CyberCard(
+      padding: const EdgeInsets.symmetric(vertical: 54, horizontal: 24),
+      child: const Column(
+        children: [
+          SizedBox(width: 56, height: 56, child: CircularProgressIndicator(strokeWidth: 3, color: CyberColors.cyan)),
+          SizedBox(height: 20),
+          Text('Tracing Public Egress…', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white)),
+          SizedBox(height: 6),
+          Text('Querying 1.1.1.1 trace & HTTPS GeoIP', style: TextStyle(fontSize: 12, color: CyberColors.textSecondary)),
+        ],
+      ),
+    ).animate().fadeIn();
+  }
+
+  Widget _buildError() {
+    return CyberCard(
+      borderColor: CyberColors.red.withValues(alpha: 0.35),
+      backgroundColor: CyberColors.red.withValues(alpha: 0.08),
+      child: Column(
+        children: [
+          const Icon(CupertinoIcons.exclamationmark_triangle_fill, color: CyberColors.red, size: 42),
+          const SizedBox(height: 12),
+          const Text('Network Trace Failed', style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800)),
+          const SizedBox(height: 6),
+          const Text('Could not reach HTTPS trace endpoints. Check internet connectivity and retry.',
+              textAlign: TextAlign.center, style: TextStyle(color: Colors.white70, fontSize: 12)),
+          const SizedBox(height: 14),
+          ElevatedButton(
+            onPressed: _fetchAll,
+            style: ElevatedButton.styleFrom(backgroundColor: CyberColors.red, foregroundColor: Colors.white),
+            child: const Text('RETRY', style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
     );
   }
 
-  Widget _buildLoadingState() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(vertical: 60, horizontal: 24),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.03),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-      ),
-      child: Column(
-        children: [
-          const SizedBox(
-            width: 70,
-            height: 70,
-            child: CircularProgressIndicator(
-              strokeWidth: 3,
-              color: Color(0xFF00D4FF),
-            ),
-          ),
-          const SizedBox(height: 24),
-          const Text(
-            'Tracing IP Address...',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Locating ISP and checking data leaks',
-            textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12, color: Colors.white54),
-          ),
-        ],
-      ),
-    ).animate().fadeIn();
-  }
-
-  Widget _buildErrorState() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(24),
-      decoration: BoxDecoration(
-        color: const Color(0xFFEF4444).withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: const Color(0xFFEF4444).withValues(alpha: 0.3)),
-      ),
-      child: Column(
-        children: [
-          const Icon(CupertinoIcons.exclamationmark_triangle_fill, color: Color(0xFFEF4444), size: 48),
-          const SizedBox(height: 16),
-          const Text('Scan Failed', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 8),
-          const Text('Could not trace the network. Please check your internet connection and try again.', textAlign: TextAlign.center, style: TextStyle(color: Colors.white70, fontSize: 12)),
-          const SizedBox(height: 16),
-          ElevatedButton(
-            onPressed: _fetchIpData,
-            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFEF4444), foregroundColor: Colors.white),
-            child: const Text('RETRY'),
-          )
-        ],
-      ),
-    ).animate().fadeIn();
-  }
-
-  Widget _buildIntelDashboard() {
-    final ip = _ipData?['query'] ?? 'Unknown';
-    final isp = _ipData?['isp'] ?? 'Unknown ISP';
-    final city = _ipData?['city'] ?? 'Unknown City';
-    final country = _ipData?['country'] ?? 'Unknown Country';
-    final statusColor = widget.isVpnConnected ? const Color(0xFF22C55E) : const Color(0xFFEF4444);
-    final statusText = widget.isVpnConnected ? 'IDENTITY HIDDEN' : 'IDENTITY EXPOSED';
+  Widget _buildDashboard() {
+    final warpVerified = _warpTrace == 'on' || _warpTrace == 'plus';
+    final protected = warpVerified || widget.isVpnConnected;
+    final statusCol = protected ? CyberColors.green : CyberColors.amber;
+    final statusLabel = warpVerified
+        ? 'WARP TUNNEL VERIFIED'
+        : (widget.isVpnConnected ? 'VPN CONNECTED' : 'DIRECT ISP EGRESS');
 
     return Column(
       children: [
-        // Main Status Card
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(24),
-          decoration: BoxDecoration(
-            color: Colors.white.withValues(alpha: 0.03),
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: statusColor.withValues(alpha: 0.3)),
-            boxShadow: [
-              BoxShadow(
-                color: statusColor.withValues(alpha: 0.1),
-                blurRadius: 30,
-                spreadRadius: 2,
-              ),
-            ],
-          ),
+        CyberCard(
+          borderColor: statusCol.withValues(alpha: 0.35),
+          glow: true,
+          onTap: () {
+            Clipboard.setData(ClipboardData(text: _ip));
+            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Copied IP: $_ip')));
+          },
           child: Column(
             children: [
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                decoration: BoxDecoration(
-                  color: statusColor.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: statusColor.withValues(alpha: 0.4)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(widget.isVpnConnected ? CupertinoIcons.checkmark_shield_fill : CupertinoIcons.exclamationmark_shield_fill, color: statusColor, size: 16),
-                    const SizedBox(width: 8),
-                    Text(statusText, style: TextStyle(color: statusColor, fontWeight: FontWeight.bold, fontSize: 11, letterSpacing: 1.2)),
-                  ],
-                ),
+              CyberBadge(
+                label: statusLabel,
+                color: statusCol,
+                icon: protected ? CupertinoIcons.checkmark_shield_fill : CupertinoIcons.exclamationmark_shield_fill,
               ),
-              const SizedBox(height: 24),
-              const Text('PUBLIC IP ADDRESS', style: TextStyle(color: Colors.white54, fontSize: 10, fontWeight: FontWeight.bold, letterSpacing: 2.0)),
-              const SizedBox(height: 8),
-              Text(ip, style: const TextStyle(color: Colors.white, fontSize: 32, fontWeight: FontWeight.w900, letterSpacing: 1.5)),
+              const SizedBox(height: 18),
+              const Text('PUBLIC IP ADDRESS',
+                  style: TextStyle(color: CyberColors.textMuted, fontSize: 10, fontWeight: FontWeight.w800, letterSpacing: 1.8)),
+              const SizedBox(height: 6),
+              Text(
+                _ip,
+                style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.w900, letterSpacing: 1.1),
+                textAlign: TextAlign.center,
+              ),
+              const SizedBox(height: 6),
+              const Text('Tap card to copy IP', style: TextStyle(color: CyberColors.textMuted, fontSize: 10)),
             ],
           ),
-        ).animate().fadeIn(duration: 500.ms).slideY(begin: 0.1),
-
-        const SizedBox(height: 20),
-
-        // Grid of details
+        ).animate().fadeIn(duration: 350.ms),
+        const SizedBox(height: 14),
         GridView.count(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           crossAxisCount: 2,
-          mainAxisSpacing: 16,
-          crossAxisSpacing: 16,
-          childAspectRatio: 1.5,
+          mainAxisSpacing: 10,
+          crossAxisSpacing: 10,
+          childAspectRatio: 1.65,
           children: [
-            _buildDetailCard('ISP', isp, CupertinoIcons.antenna_radiowaves_left_right),
-            _buildDetailCard('LOCATION', '$city, $country', CupertinoIcons.location_solid),
-            _buildDetailCard('DNS LEAK', widget.isVpnConnected ? 'SECURE' : 'VULNERABLE', CupertinoIcons.lock_shield_fill, color: widget.isVpnConnected ? const Color(0xFF22C55E) : const Color(0xFFEF4444)),
-            _buildDetailCard('WEB TRACKING', widget.isVpnConnected ? 'BLOCKED' : 'ACTIVE', CupertinoIcons.eye_slash_fill, color: widget.isVpnConnected ? const Color(0xFF22C55E) : const Color(0xFFEF4444)),
+            _detail('ISP / ORG', _isp.isNotEmpty ? _isp : 'Unknown', CupertinoIcons.antenna_radiowaves_left_right),
+            _detail('LOCATION', _city.isNotEmpty ? '$_city, $_country' : (_country.isNotEmpty ? _country : 'Unknown'), CupertinoIcons.location_solid),
+            _detail('CLOUDFLARE POP', _cfColo.isNotEmpty ? '$_cfColo${_asn.isNotEmpty ? ' • $_asn' : ''}' : (_asn.isNotEmpty ? _asn : 'N/A'), CupertinoIcons.cloud_fill),
+            _detail(
+              '1.1.1.1 TLS RTT',
+              _edgeLatencyMs != null ? '${_edgeLatencyMs}ms (${_tlsProto.isNotEmpty ? _tlsProto : 'TLS'})' : 'Unavailable',
+              CupertinoIcons.speedometer,
+              color: _edgeLatencyMs != null && _edgeLatencyMs! < 120 ? CyberColors.green : CyberColors.amber,
+            ),
           ],
-        ).animate().fadeIn(delay: 200.ms, duration: 500.ms),
-        
-        const SizedBox(height: 24),
-        
-        // Premium feature teaser
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(colors: [Color(0xFF9333EA), Color(0xFF00D4FF)]),
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: const Row(
+        ),
+        const SizedBox(height: 14),
+        CyberCard(
+          child: Row(
             children: [
-              Icon(CupertinoIcons.sparkles, color: Colors.white, size: 28),
-              SizedBox(width: 16),
+              Icon(
+                warpVerified ? CupertinoIcons.lock_shield_fill : CupertinoIcons.info_circle_fill,
+                color: warpVerified ? CyberColors.green : CyberColors.cyan,
+                size: 22,
+              ),
+              const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Data Breach Scanner', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14)),
-                    SizedBox(height: 4),
-                    Text('Check if your passwords are leaked on the dark web. Coming in v2.0!', style: TextStyle(color: Colors.white70, fontSize: 11)),
+                    Text(
+                      warpVerified ? 'Cloudflare Trace: warp=$_warpTrace' : 'Timezone: ${_timezone.isNotEmpty ? _timezone : 'Unknown'}',
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      warpVerified
+                          ? 'Cloudflare edge $_cfColo confirmed your traffic exits through the encrypted WARP tunnel.'
+                          : 'Connect WARP VPN on the first tab to mask your ISP IP and DNS queries.',
+                      style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11, height: 1.4),
+                    ),
                   ],
                 ),
               ),
             ],
           ),
-        ).animate().fadeIn(delay: 400.ms),
+        ),
       ],
     );
   }
 
-  Widget _buildDetailCard(String title, String value, IconData icon, {Color? color}) {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.03),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.05)),
-      ),
+  Widget _detail(String title, String value, IconData icon, {Color? color}) {
+    return CyberCard(
+      padding: const EdgeInsets.all(14),
+      radius: 16,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           Row(
             children: [
-              Icon(icon, color: color ?? const Color(0xFF00D4FF), size: 16),
-              const SizedBox(width: 8),
-              Text(title, style: const TextStyle(color: Colors.white54, fontSize: 9, fontWeight: FontWeight.bold, letterSpacing: 1.5)),
+              Icon(icon, color: color ?? CyberColors.cyan, size: 14),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(title,
+                    style: const TextStyle(color: CyberColors.textMuted, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 1),
+                    overflow: TextOverflow.ellipsis),
+              ),
             ],
           ),
           const Spacer(),
           Text(
             value,
-            style: TextStyle(color: color ?? Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
+            style: TextStyle(color: color ?? Colors.white, fontSize: 13, fontWeight: FontWeight.w700),
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),

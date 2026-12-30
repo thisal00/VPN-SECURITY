@@ -1,29 +1,31 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
-import 'dart:ui';
-import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart';
-import 'package:flutter/services.dart';
-import 'package:wireguard_flutter/wireguard_flutter.dart';
+
 import 'package:fl_chart/fl_chart.dart';
+import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
-import 'warp_config.dart';
-import 'warp_api.dart';
-import 'warp_storage.dart';
+
+import 'auto_protection_service.dart';
+import 'network_intel_screen.dart';
 import 'network_scanner_screen.dart';
-import 'spy_camera_detector.dart';
 import 'security_logs_screen.dart';
 import 'settings_screen.dart';
-import 'auto_protection_service.dart';
-import 'onboarding_screen.dart';
-import 'package:google_mobile_ads/google_mobile_ads.dart';
-import 'ad_service.dart';
 import 'splash_screen.dart';
-import 'network_intel_screen.dart';
+import 'spy_camera_detector.dart';
+import 'ui/cyber_theme.dart';
+import 'vpn_controller.dart';
+import 'warp_config.dart';
+import 'warp_storage.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+  ));
   runApp(const WarpShieldApp());
 }
 
@@ -36,19 +38,17 @@ class WarpShieldApp extends StatelessWidget {
       title: 'Secure+ Cyber Shield',
       debugShowCheckedModeBanner: false,
       theme: ThemeData.dark().copyWith(
-        scaffoldBackgroundColor: const Color(0xFF070B14),
+        scaffoldBackgroundColor: CyberColors.bgBottom,
         colorScheme: const ColorScheme.dark(
-          primary: Color(0xFF00D4FF),
-          secondary: Color(0xFF9333EA),
-          surface: Color(0xFF111827),
+          primary: CyberColors.cyan,
+          secondary: CyberColors.violet,
+          surface: CyberColors.surface,
         ),
       ),
       home: const SplashScreen(),
     );
   }
 }
-
-enum VpnState { disconnected, registering, connecting, connected, disconnecting, error }
 
 class MainSuperAppShell extends StatefulWidget {
   const MainSuperAppShell({super.key});
@@ -57,377 +57,105 @@ class MainSuperAppShell extends StatefulWidget {
   State<MainSuperAppShell> createState() => _MainSuperAppShellState();
 }
 
-class _MainSuperAppShellState extends State<MainSuperAppShell> with TickerProviderStateMixin {
-  final _wg = WireGuardFlutter.instance;
-  static const _channel = MethodChannel('billion.group.wireguard_flutter/wgcontrol');
-
-  int _currentTabIndex = 0;
-  VpnState _state = VpnState.disconnected;
-  WarpConfig? _config;
-  bool _isInitialized = false;
-  int _currentEndpointIndex = Random().nextInt(WarpConfig.failoverEndpoints.length);
-  bool _userManuallyDisconnected = false;
-
-  // Connection timer
-  Timer? _timer;
-  int _secondsConnected = 0;
-
-  // Real speed tracking
-  Timer? _speedTimer;
-  int _lastRxBytes = 0;
-  int _lastTxBytes = 0;
-  double _currentDown = 0.0;
-  double _currentUp = 0.0;
-  final List<FlSpot> _downloadSpots = [];
-  final List<FlSpot> _uploadSpots = [];
-  double _timeX = 0.0;
-  double _totalDownMB = 0.0;
-  double _totalUpMB = 0.0;
-
-  // Real ping
-  int _ping = 0;
-  bool _isPinging = false;
-
-  // Live Threat Logs
-  final List<String> _securityLogs = [];
+class _MainSuperAppShellState extends State<MainSuperAppShell> {
+  final VpnController _vpn = VpnController.instance;
+  int _currentTab = 0;
+  Timer? _clockTimer;
 
   @override
   void initState() {
     super.initState();
-    _initChartData();
-    _initializeApp();
-    _startNetworkMonitoring();
-    
-    // Load the first interstitial ad proactively
-    AdService.loadInterstitialAd();
-  }
-
-  void _startNetworkMonitoring() {
+    _vpn.init();
+    _clockTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && _vpn.isConnected) setState(() {});
+    });
     AutoProtectionService.startMonitoring(
       onUntrustedWifiDetected: (ssid) {
-        if (!_isConnected && !_isBusy && !_userManuallyDisconnected) {
-          _addLog("Public/Unsecured Wi-Fi detected ($ssid) -> Auto-Shield engaging...");
-          _toggleVpn();
+        if (!_vpn.isConnected && !_vpn.isBusy && !_vpn.userManuallyDisconnected) {
+          _vpn.log('Unsecured Wi-Fi ($ssid) detected — engaging Auto-Shield', LogLevel.warn);
+          _vpn.connect(auto: true);
         }
       },
-      onNetworkChanged: () {
-        _measurePing();
-      },
+      onNetworkChanged: _vpn.measurePing,
     );
   }
 
   @override
   void dispose() {
-    _timer?.cancel();
-    _speedTimer?.cancel();
+    _clockTimer?.cancel();
     AutoProtectionService.stopMonitoring();
     super.dispose();
   }
 
-  void _addLog(String msg) {
-    final time = DateTime.now().toIso8601String().substring(11, 19);
-    setState(() {
-      _securityLogs.add("[$time] $msg");
-      if (_securityLogs.length > 100) _securityLogs.removeAt(0);
-    });
-  }
-
-  void _initChartData() {
-    for (int i = 0; i < 30; i++) {
-      _downloadSpots.add(FlSpot(i.toDouble(), 0));
-      _uploadSpots.add(FlSpot(i.toDouble(), 0));
-    }
-    _timeX = 29.0;
-  }
-
-  Future<void> _initializeApp() async {
-    _addLog("Initializing Native AmneziaWG Tunnel...");
-    try {
-      await _wg.initialize(interfaceName: 'WARP_Tunnel');
-      final savedKeys = await WarpStorage.loadKeys();
-      if (savedKeys != null) {
-        _config = WarpConfig.fromMap(savedKeys);
-        _addLog("Loaded keys from Hardware Keystore");
-      } else {
-        _config = WarpConfig.fallback();
-        _addLog("Fallback configuration loaded");
-      }
-      setState(() => _isInitialized = true);
-      _measurePing();
-    } catch (e) {
-      _addLog("ERROR: Init failed - $e");
-      setState(() => _state = VpnState.error);
-      _showError('Init failed: $e');
-    }
-  }
-
-  Future<void> _measurePing() async {
-    if (_isPinging) return;
-    setState(() => _isPinging = true);
-    try {
-      final endpoint = _config?.endpoint.split(':').first ?? '162.159.192.1';
-      final stopwatch = Stopwatch()..start();
-      final socket = await Socket.connect(endpoint, 443, timeout: const Duration(seconds: 3));
-      stopwatch.stop();
-      socket.destroy();
-      if (mounted) setState(() => _ping = stopwatch.elapsedMilliseconds);
-    } catch (_) {
-      if (mounted) setState(() => _ping = -1);
-    }
-    if (mounted) setState(() => _isPinging = false);
-  }
-
-  Future<void> _pollTrafficStats() async {
-    try {
-      final result = await _channel.invokeMethod('getTrafficStats');
-      if (result != null) {
-        final rxBytes = (result['rx'] as num).toInt();
-        final txBytes = (result['tx'] as num).toInt();
-
-        if (_lastRxBytes > 0) {
-          final rxDelta = rxBytes - _lastRxBytes;
-          final txDelta = txBytes - _lastTxBytes;
-          _currentDown = (rxDelta * 2 * 8) / 1000000.0;
-          _currentUp = (txDelta * 2 * 8) / 1000000.0;
-          if (_currentDown < 0) _currentDown = 0;
-          if (_currentUp < 0) _currentUp = 0;
-          if (rxDelta > 0) _totalDownMB += rxDelta / 1000000.0;
-          if (txDelta > 0) _totalUpMB += txDelta / 1000000.0;
-        }
-        _lastRxBytes = rxBytes;
-        _lastTxBytes = txBytes;
-      }
-    } catch (e) {
-      debugPrint("TrafficStats error: $e");
-    }
-  }
-
-  Future<bool> _ensureRegistered() async {
-    if (await WarpStorage.isRegistered()) return true;
-    setState(() => _state = VpnState.registering);
-    _addLog("Registering device keypair with Cloudflare WARP API...");
-    final keys = await WarpApi.registerDevice();
-    if (keys != null) {
-      await WarpStorage.saveKeys(keys);
-      _config = WarpConfig.fromMap(keys);
-      _addLog("Registration successful! Saved to Hardware Keystore");
-      return true;
-    }
-    _addLog("Registration fallback activated");
-    _config = WarpConfig.fallback();
-    return true;
-  }
-
-  Future<void> _toggleVpn() async {
-    if (_config == null || !_isInitialized) return;
-    
-    HapticFeedback.mediumImpact();
-    
-    // Show Interstitial Ad before connection logic if connecting
-    if (_state != VpnState.connected) {
-      await AdService.showInterstitialAd(() async {
-        await _executeVpnToggle();
-      });
-    } else {
-      await _executeVpnToggle();
-    }
-  }
-
-  Future<void> _executeVpnToggle() async {
-    try {
-      if (_state == VpnState.connected) {
-        setState(() {
-          _state = VpnState.disconnecting;
-          _userManuallyDisconnected = true;
-        });
-        _addLog("Stopping VPN tunnel...");
-        await _wg.stopVpn();
-        _stopTimer();
-        _addLog("VPN tunnel disconnected safely");
-        setState(() => _state = VpnState.disconnected);
-      } else {
-        await _ensureRegistered();
-        setState(() {
-          _state = VpnState.connecting;
-          _userManuallyDisconnected = false;
-        });
-        _addLog("Initiating Secure Tunnel connection...");
-
-        bool connected = false;
-        for (int i = 0; i < WarpConfig.failoverEndpoints.length && !connected; i++) {
-          final endpointIndex = (_currentEndpointIndex + i) % WarpConfig.failoverEndpoints.length;
-          final endpoint = WarpConfig.failoverEndpoints[endpointIndex];
-          final configToUse = _config!.withEndpoint(endpoint);
-
-          try {
-            _addLog("Attempting handshake on: $endpoint");
-            await _wg.startVpn(
-              serverAddress: configToUse.endpoint,
-              wgQuickConfig: configToUse.generateWgQuickConfig(),
-              providerBundleIdentifier: 'com.warpshield.vpn.WireGuardExtension',
-            );
-            await Future.delayed(const Duration(milliseconds: 800));
-            connected = true;
-            _currentEndpointIndex = endpointIndex;
-            _config = configToUse;
-            _addLog("Handshake Response Received! Protected via $endpoint");
-          } catch (e) {
-            _addLog("Endpoint $endpoint failed, trying backup...");
-            if (i < WarpConfig.failoverEndpoints.length - 1) {
-              try { await _wg.stopVpn(); } catch (_) {}
-              await Future.delayed(const Duration(milliseconds: 300));
-            }
-          }
-        }
-
-        if (connected) {
-          _startTimer();
-          setState(() => _state = VpnState.connected);
-        } else {
-          throw Exception("All failover endpoints rejected handshake");
-        }
-      }
-    } catch (e) {
-      _stopTimer();
-      _addLog("ERROR: Connection failed - $e");
-      setState(() => _state = VpnState.error);
-      _showError('Connection failed: $e');
-      await Future.delayed(const Duration(seconds: 2));
-      if (mounted) setState(() => _state = VpnState.disconnected);
-    }
-  }
-
-  void _showError(String msg) {
-    if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(msg, style: const TextStyle(fontSize: 12)),
-        backgroundColor: const Color(0xFFE11D48),
-        behavior: SnackBarBehavior.floating,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-      ),
-    );
-  }
-
-  void _startTimer() {
-    _secondsConnected = 0;
-    _totalDownMB = 0;
-    _totalUpMB = 0;
-    _lastRxBytes = 0;
-    _lastTxBytes = 0;
-
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() => _secondsConnected++);
-    });
-
-    _speedTimer = Timer.periodic(const Duration(milliseconds: 500), (_) async {
-      if (!mounted || !_isConnected) return;
-      await _pollTrafficStats();
-      setState(() {
-        _timeX += 0.5;
-        _downloadSpots.removeAt(0);
-        _uploadSpots.removeAt(0);
-        _downloadSpots.add(FlSpot(_timeX, _currentDown.clamp(0, 500)));
-        _uploadSpots.add(FlSpot(_timeX, _currentUp.clamp(0, 500)));
-      });
-    });
-  }
-
-  void _stopTimer() {
-    _timer?.cancel();
-    _speedTimer?.cancel();
-    _secondsConnected = 0;
-    setState(() {
-      _currentUp = 0;
-      _currentDown = 0;
-    });
-  }
-
-  bool get _isBusy => _state == VpnState.connecting || _state == VpnState.disconnecting || _state == VpnState.registering;
-  bool get _isConnected => _state == VpnState.connected;
-
-  Color get _accentColor {
-    if (_isConnected) return const Color(0xFF00D4FF);
-    if (_isBusy) return const Color(0xFF9333EA);
-    if (_state == VpnState.error) return const Color(0xFFE11D48);
-    return const Color(0xFF374151);
-  }
-
-  String _formatDuration(int totalSeconds) {
-    final h = (totalSeconds ~/ 3600).toString().padLeft(2, '0');
-    final m = ((totalSeconds % 3600) ~/ 60).toString().padLeft(2, '0');
-    final s = (totalSeconds % 60).toString().padLeft(2, '0');
-    return '$h:$m:$s';
-  }
-
-  String _formatBytes(double mb) {
-    if (mb >= 1000) return '${(mb / 1000).toStringAsFixed(1)} GB';
-    return '${mb.toStringAsFixed(1)} MB';
-  }
-
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      extendBody: true,
-      body: Container(
-        decoration: const BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Color(0xFF0F172A), Color(0xFF020617)],
+    return ListenableBuilder(
+      listenable: _vpn,
+      builder: (context, _) {
+        final glow = _vpn.isConnected
+            ? CyberColors.cyan
+            : (_vpn.state == VpnState.error ? CyberColors.red : CyberColors.violet);
+
+        return Scaffold(
+          extendBody: true,
+          backgroundColor: CyberColors.bgBottom,
+          body: CyberBackground(
+            glowColor: glow,
+            child: IndexedStack(
+              index: _currentTab,
+              children: [
+                _VpnDashboard(
+                  vpn: _vpn,
+                  onOpenSignals: () => setState(() => _currentTab = 1),
+                  onOpenLogs: () => _openLogsSheet(context),
+                ),
+                NetworkScannerScreen(
+                  isVpnConnected: _vpn.isConnected,
+                  onAutoShield: () {
+                    setState(() => _currentTab = 0);
+                    if (!_vpn.isConnected && !_vpn.isBusy) _vpn.connect();
+                  },
+                ),
+                const SpyCameraDetector(),
+                NetworkIntelScreen(isVpnConnected: _vpn.isConnected),
+                const SettingsScreen(),
+              ],
+            ),
           ),
-        ),
-        child: IndexedStack(
-          index: _currentTabIndex,
-          children: [
-            _buildVpnDashboard(),
-            NetworkScannerScreen(
-              isVpnConnected: _isConnected,
-              onAutoShield: () {
-                setState(() => _currentTabIndex = 0);
-                if (!_isConnected) _toggleVpn();
-              },
-            ),
-            const SpyCameraDetector(),
-            NetworkIntelScreen(isVpnConnected: _isConnected),
-            SettingsScreen(
-              onClearKeys: () async {
-                await WarpStorage.clearKeys();
-                _addLog("Hardware Keystore keys wiped");
-                if (mounted) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: const Text('Keys wiped. Will re-register on next connect.'),
-                      backgroundColor: const Color(0xFF1E293B),
-                      behavior: SnackBarBehavior.floating,
-                    ),
-                  );
-                }
-              },
-            ),
-          ],
-        ),
-      ),
-      bottomNavigationBar: _buildProBottomNavBar(),
+          bottomNavigationBar: _buildBottomNav(),
+        );
+      },
     );
   }
 
-  Widget _buildProBottomNavBar() {
+  void _openLogsSheet(BuildContext context) {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => const SizedBox(height: 540, child: SecurityLogsScreen()),
+    );
+  }
+
+  Widget _buildBottomNav() {
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xFF0F172A),
-        border: Border(top: BorderSide(color: Colors.white.withValues(alpha: 0.05))),
+        color: CyberColors.surface.withValues(alpha: 0.94),
+        border: Border(top: BorderSide(color: Colors.white.withValues(alpha: 0.08))),
       ),
       child: BottomNavigationBar(
-        currentIndex: _currentTabIndex,
-        onTap: (index) => setState(() => _currentTabIndex = index),
+        currentIndex: _currentTab,
+        onTap: (i) {
+          HapticFeedback.selectionClick();
+          setState(() => _currentTab = i);
+        },
         backgroundColor: Colors.transparent,
         elevation: 0,
         type: BottomNavigationBarType.fixed,
-        selectedItemColor: const Color(0xFF0EA5E9),
-        unselectedItemColor: const Color(0xFF64748B),
-        selectedLabelStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
-        unselectedLabelStyle: const TextStyle(fontSize: 11),
+        selectedItemColor: CyberColors.cyan,
+        unselectedItemColor: CyberColors.textMuted,
+        selectedLabelStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+        unselectedLabelStyle: const TextStyle(fontSize: 10),
         items: const [
           BottomNavigationBarItem(icon: Icon(CupertinoIcons.shield_fill), label: 'VPN'),
           BottomNavigationBarItem(icon: Icon(CupertinoIcons.antenna_radiowaves_left_right), label: 'Signals'),
@@ -438,262 +166,291 @@ class _MainSuperAppShellState extends State<MainSuperAppShell> with TickerProvid
       ),
     );
   }
+}
 
-  Widget _buildVpnDashboard() {
+class _VpnDashboard extends StatelessWidget {
+  final VpnController vpn;
+  final VoidCallback onOpenSignals;
+  final VoidCallback onOpenLogs;
+
+  const _VpnDashboard({
+    required this.vpn,
+    required this.onOpenSignals,
+    required this.onOpenLogs,
+  });
+
+  @override
+  Widget build(BuildContext context) {
     return SafeArea(
-      child: Column(
-        children: [
-          _buildTopBar(),
-          const SizedBox(height: 16),
-          _buildServerSelector(),
-          const Spacer(),
-          _buildCenterButton(),
-          const Spacer(),
-          if (_isConnected) _buildSpeedGraph(),
-          if (!_isConnected) _buildDisconnectedInfo(),
-          const SizedBox(height: 16),
-          _buildInfoCards(),
-          const SizedBox(height: 80), // padding for bottom nav
-        ],
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 10, 20, 98),
+        child: Column(
+          children: [
+            _buildTopBar(),
+            const SizedBox(height: 16),
+            _buildServerCard(context),
+            const SizedBox(height: 26),
+            _buildPowerButton(),
+            const SizedBox(height: 18),
+            if (vpn.lastError != null && vpn.state == VpnState.error) ...[
+              _buildErrorCard(vpn.lastError!),
+              const SizedBox(height: 14),
+            ],
+            if (vpn.isConnected) _buildSpeedCard() else _buildStatusCard(),
+            const SizedBox(height: 14),
+            _buildInfoRow(),
+          ],
+        ),
       ),
     );
   }
 
   Widget _buildTopBar() {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          const Icon(CupertinoIcons.lock_shield_fill, color: Color(0xFF00D4FF), size: 28),
-          const Column(
+    return Row(
+      children: [
+        Container(
+          padding: const EdgeInsets.all(9),
+          decoration: BoxDecoration(
+            color: CyberColors.cyan.withValues(alpha: 0.14),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: CyberColors.cyan.withValues(alpha: 0.3)),
+          ),
+          child: const Icon(CupertinoIcons.lock_shield_fill, color: CyberColors.cyan, size: 22),
+        ),
+        const SizedBox(width: 12),
+        const Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('SECURE+ CYBER SHIELD', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 0.5)),
-              Text('PREMIUM VPN', style: TextStyle(color: Colors.white54, fontSize: 10, letterSpacing: 1.5)),
+              Text('SECURE+ CYBER SHIELD',
+                  style: TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w900, letterSpacing: 0.6)),
+              Text('CLOUDFLARE WARP • AMNEZIAWG',
+                  style: TextStyle(color: CyberColors.textSecondary, fontSize: 10, letterSpacing: 1.2)),
             ],
           ),
-          GestureDetector(
-            onTap: () {
-              HapticFeedback.selectionClick();
-              setState(() => _currentTabIndex = 1); // switch to Wi-Fi scanner
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              decoration: BoxDecoration(
-                color: const Color(0xFF22C55E).withValues(alpha: 0.15),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: const Color(0xFF22C55E).withValues(alpha: 0.3)),
-              ),
-              child: const Row(
-                children: [
-                  Icon(CupertinoIcons.wifi, color: Color(0xFF22C55E), size: 14),
-                  SizedBox(width: 4),
-                  Text('AUDIT', style: TextStyle(color: Color(0xFF22C55E), fontSize: 9, fontWeight: FontWeight.bold)),
-                ],
-              ),
+        ),
+        IconButton(
+          onPressed: onOpenLogs,
+          tooltip: 'Tunnel Logs',
+          icon: const Icon(CupertinoIcons.doc_text, color: CyberColors.textSecondary, size: 20),
+        ),
+        GestureDetector(
+          onTap: () {
+            HapticFeedback.selectionClick();
+            onOpenSignals();
+          },
+          child: const CyberBadge(label: 'AUDIT', color: CyberColors.green, icon: CupertinoIcons.wifi),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildServerCard(BuildContext context) {
+    final endpoint = vpn.config?.endpoint ?? WarpConfig.failoverEndpoints.first;
+    final ping = vpn.pingMs;
+    final pingCol = ping > 0 && ping < 100
+        ? CyberColors.green
+        : (ping >= 100 ? CyberColors.amber : CyberColors.textSecondary);
+
+    return CyberCard(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+      radius: 18,
+      onTap: () => _openEndpointSheet(context),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: CyberColors.cyan.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(10),
             ),
-          )
+            child: const Icon(CupertinoIcons.globe, color: CyberColors.cyan, size: 18),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('CLOUDFLARE EDGE ENDPOINT',
+                    style: TextStyle(color: CyberColors.textMuted, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 1.2)),
+                const SizedBox(height: 2),
+                Text(endpoint, style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700)),
+              ],
+            ),
+          ),
+          GestureDetector(
+            onTap: vpn.measurePing,
+            child: Row(
+              children: [
+                if (vpn.pinging)
+                  const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 1.5, color: CyberColors.cyan))
+                else ...[
+                  Text(
+                    ping > 0 ? '${ping}ms' : (ping == 0 ? '...' : 'N/A'),
+                    style: TextStyle(color: pingCol, fontSize: 12, fontWeight: FontWeight.w800),
+                  ),
+                  const SizedBox(width: 6),
+                  const Icon(CupertinoIcons.chevron_down, color: CyberColors.textMuted, size: 14),
+                ],
+              ],
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildServerSelector() {
-    final endpoint = _config?.endpoint ?? WarpConfig.failoverEndpoints[0];
-    final ip = endpoint.split(':').first;
+  Widget _buildPowerButton() {
+    final connected = vpn.isConnected;
+    final busy = vpn.isBusy;
+    final isErr = vpn.state == VpnState.error;
 
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 24),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(20),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 15, sigmaY: 15),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.05),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
-            ),
-            child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('SECURE EDGE SERVER', style: TextStyle(color: Colors.white54, fontSize: 10, letterSpacing: 1.5)),
-              const SizedBox(height: 4),
-              Row(
-                children: [
-                  const Text('🌐', style: TextStyle(fontSize: 16)),
-                  const SizedBox(width: 8),
-                  Text(ip, style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
-                ],
-              ),
-            ],
-          ),
-          GestureDetector(
-            onTap: _measurePing,
-            child: Row(
+    final accent = connected
+        ? CyberColors.cyan
+        : (busy ? CyberColors.violet : (isErr ? CyberColors.red : CyberColors.textSecondary));
+
+    final label = switch (vpn.state) {
+      VpnState.disconnected => 'TAP TO PROTECT',
+      VpnState.registering => 'REGISTERING…',
+      VpnState.connecting => 'HANDSHAKING…',
+      VpnState.connected => 'PROTECTED',
+      VpnState.disconnecting => 'STOPPING…',
+      VpnState.error => 'RETRY CONNECT',
+    };
+
+    return Column(
+      children: [
+        GestureDetector(
+          onTap: () {
+            HapticFeedback.mediumImpact();
+            vpn.toggle();
+          },
+          child: SizedBox(
+            width: 214,
+            height: 214,
+            child: Stack(
+              alignment: Alignment.center,
               children: [
-                if (_isPinging)
-                  const SizedBox(
-                    width: 12, height: 12,
-                    child: CircularProgressIndicator(strokeWidth: 1.5, color: Colors.white54),
-                  )
-                else ...[
-                  Text(
-                    _ping > 0 ? '${_ping}ms' : _ping == 0 ? '...' : 'err',
-                    style: TextStyle(
-                      color: _ping > 0 && _ping < 100 ? const Color(0xFF22C55E) : _ping >= 100 ? const Color(0xFFFBBF24) : Colors.white54,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
+                if (connected || busy)
+                  Container(
+                    width: 210,
+                    height: 210,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      gradient: RadialGradient(
+                        colors: [accent.withValues(alpha: 0.22), Colors.transparent],
+                        stops: const [0.45, 1.0],
+                      ),
                     ),
+                  ).animate(onPlay: (c) => c.repeat(reverse: true)).scale(
+                        begin: const Offset(0.94, 0.94),
+                        end: const Offset(1.06, 1.06),
+                        duration: 1800.ms,
+                      ),
+                Container(
+                  width: 168,
+                  height: 168,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: connected
+                          ? [CyberColors.cyan.withValues(alpha: 0.24), CyberColors.violet.withValues(alpha: 0.16)]
+                          : [CyberColors.surfaceRaised, CyberColors.surface],
+                    ),
+                    border: Border.all(
+                      color: connected ? CyberColors.cyan : accent.withValues(alpha: 0.45),
+                      width: 2,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: connected ? CyberColors.cyan.withValues(alpha: 0.34) : Colors.black45,
+                        blurRadius: 28,
+                        spreadRadius: 2,
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 4),
-                  Icon(
-                    CupertinoIcons.chart_bar_alt_fill,
-                    color: _ping > 0 && _ping < 100 ? const Color(0xFF22C55E) : _ping >= 100 ? const Color(0xFFFBBF24) : Colors.white54,
-                    size: 16,
-                  ),
-                ],
-              ],
-            ),
-          )
-        ],
-      ),
-          ),
-        ),
-      ),
-    ).animate().fadeIn(duration: 600.ms).slideY(begin: -0.15);
-  }
-
-  Widget _buildCenterButton() {
-    return GestureDetector(
-      onTap: _isBusy ? null : _toggleVpn,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          // Subtle glowing background for connected state
-          if (_isConnected)
-            Container(
-              width: 220,
-              height: 220,
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                gradient: RadialGradient(
-                  colors: [
-                    const Color(0xFF00D4FF).withValues(alpha: 0.15),
-                    Colors.transparent,
-                  ],
-                  stops: const [0.4, 1.0],
-                ),
-              ),
-            ).animate(onPlay: (c) => c.repeat(reverse: true))
-             .scale(begin: const Offset(0.95, 0.95), end: const Offset(1.05, 1.05), duration: 2000.ms),
-
-          // Main premium connect button
-          Container(
-            width: 170,
-            height: 170,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: _isConnected ? const Color(0xFF00D4FF).withValues(alpha: 0.15) : Colors.white.withValues(alpha: 0.05),
-              border: Border.all(
-                color: _isConnected ? const Color(0xFF00D4FF).withValues(alpha: 0.8) : Colors.white.withValues(alpha: 0.2),
-                width: 1.5,
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: _isConnected ? const Color(0xFF00D4FF).withValues(alpha: 0.3) : Colors.black26,
-                  blurRadius: 20,
-                  spreadRadius: 2,
-                  offset: const Offset(0, 8),
-                ),
-              ],
-            ),
-            child: ClipOval(
-              child: BackdropFilter(
-                filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                child: Center(
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      _buildButtonIcon(),
-                      const SizedBox(height: 12),
+                      if (busy)
+                        SizedBox(
+                          width: 44,
+                          height: 44,
+                          child: CircularProgressIndicator(strokeWidth: 3, color: accent),
+                        )
+                      else
+                        Icon(
+                          connected ? CupertinoIcons.shield_fill : CupertinoIcons.power,
+                          size: 54,
+                          color: connected ? Colors.white : accent,
+                        ),
+                      const SizedBox(height: 10),
                       Text(
-                        _state == VpnState.disconnected
-                            ? 'TAP TO CONNECT'
-                            : _state == VpnState.connected
-                                ? 'CONNECTED'
-                                : _state.name.toUpperCase(),
+                        label,
                         style: TextStyle(
-                          color: _isConnected ? const Color(0xFF00D4FF) : Colors.white,
-                          fontWeight: FontWeight.bold,
+                          color: connected ? CyberColors.cyan : Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w900,
                           letterSpacing: 1.2,
-                          fontSize: 12,
                         ),
                       ),
-                      if (_isConnected)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 6.0),
-                          child: Text(
-                            _formatDuration(_secondsConnected),
-                            style: const TextStyle(
-                              color: Colors.white70,
-                              fontSize: 12,
-                              fontWeight: FontWeight.w500,
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
+                      if (connected) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          formatDuration(vpn.uptime),
+                          style: const TextStyle(
+                            color: Colors.white70,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: [FontFeature.tabularFigures()],
                           ),
-                        )
+                        ),
+                      ],
                     ],
                   ),
                 ),
-              ),
+              ],
             ),
           ),
+        ),
+        if (busy)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              'Tap ring to cancel',
+              style: const TextStyle(color: CyberColors.textMuted, fontSize: 11),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildErrorCard(String err) {
+    return CyberCard(
+      padding: const EdgeInsets.all(14),
+      radius: 16,
+      borderColor: CyberColors.red.withValues(alpha: 0.45),
+      backgroundColor: CyberColors.red.withValues(alpha: 0.10),
+      child: Row(
+        children: [
+          const Icon(CupertinoIcons.exclamationmark_triangle_fill, color: CyberColors.red, size: 18),
+          const SizedBox(width: 10),
+          Expanded(child: Text(err, style: const TextStyle(color: Colors.white70, fontSize: 12))),
         ],
       ),
     );
   }
 
-  Widget _buildButtonIcon() {
-    if (_isBusy) {
-      return const SizedBox(
-        width: 48, height: 48,
-        child: CircularProgressIndicator(strokeWidth: 3, color: Color(0xFF9333EA)),
-      );
-    }
-    return Icon(
-      CupertinoIcons.shield,
-      size: 64,
-      color: _isConnected ? Colors.white : _accentColor,
-    ).animate(target: _isConnected ? 1 : 0).shimmer(duration: 2.seconds, color: Colors.white);
-  }
-
-  Widget _buildSpeedGraph() {
-    final maxY = [
-      ..._downloadSpots.map((s) => s.y),
-      ..._uploadSpots.map((s) => s.y),
-      10.0,
-    ].reduce(max) * 1.3;
-
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 24),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(24),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 15, sigmaY: 15),
-          child: Container(
-            padding: const EdgeInsets.all(16),
-            height: 170,
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.05),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
-            ),
-            child: Column(
+  Widget _buildSpeedCard() {
+    final maxY = max(
+      1.0,
+      [...vpn.downHistory, ...vpn.upHistory].reduce(max) * 1.3,
+    );
+    return CyberCard(
+      padding: const EdgeInsets.all(16),
+      child: Column(
         children: [
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -701,12 +458,14 @@ class _MainSuperAppShellState extends State<MainSuperAppShell> with TickerProvid
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('DOWNLOAD', style: TextStyle(color: Colors.white54, fontSize: 9, letterSpacing: 1)),
+                  const Text('DOWNLOAD', style: TextStyle(color: CyberColors.textMuted, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 1)),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      Text('${_currentDown.toStringAsFixed(1)} ', style: const TextStyle(color: Color(0xFF00D4FF), fontSize: 22, fontWeight: FontWeight.bold, fontFeatures: [FontFeature.tabularFigures()])),
-                      const Text('Mbps ↓', style: TextStyle(color: Color(0xFF00D4FF), fontSize: 11)),
+                      Text(vpn.downMbps.toStringAsFixed(2),
+                          style: const TextStyle(color: CyberColors.cyan, fontSize: 20, fontWeight: FontWeight.w900, fontFeatures: [FontFeature.tabularFigures()])),
+                      const SizedBox(width: 4),
+                      const Text('Mbps ↓', style: TextStyle(color: CyberColors.cyan, fontSize: 11)),
                     ],
                   ),
                 ],
@@ -714,12 +473,14 @@ class _MainSuperAppShellState extends State<MainSuperAppShell> with TickerProvid
               Column(
                 crossAxisAlignment: CrossAxisAlignment.end,
                 children: [
-                  const Text('UPLOAD', style: TextStyle(color: Colors.white54, fontSize: 9, letterSpacing: 1)),
+                  const Text('UPLOAD', style: TextStyle(color: CyberColors.textMuted, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 1)),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      Text('${_currentUp.toStringAsFixed(1)} ', style: const TextStyle(color: Color(0xFF9333EA), fontSize: 22, fontWeight: FontWeight.bold, fontFeatures: [FontFeature.tabularFigures()])),
-                      const Text('Mbps ↑', style: TextStyle(color: Color(0xFF9333EA), fontSize: 11)),
+                      Text(vpn.upMbps.toStringAsFixed(2),
+                          style: const TextStyle(color: CyberColors.violet, fontSize: 20, fontWeight: FontWeight.w900, fontFeatures: [FontFeature.tabularFigures()])),
+                      const SizedBox(width: 4),
+                      const Text('Mbps ↑', style: TextStyle(color: CyberColors.violet, fontSize: 11)),
                     ],
                   ),
                 ],
@@ -727,36 +488,31 @@ class _MainSuperAppShellState extends State<MainSuperAppShell> with TickerProvid
             ],
           ),
           const SizedBox(height: 10),
-          Expanded(
+          SizedBox(
+            height: 82,
             child: LineChart(
               LineChartData(
                 gridData: const FlGridData(show: false),
                 titlesData: const FlTitlesData(show: false),
                 borderData: FlBorderData(show: false),
-                minX: _timeX - 15,
-                maxX: _timeX,
                 minY: 0,
                 maxY: maxY,
                 lineBarsData: [
                   LineChartBarData(
-                    spots: _downloadSpots,
+                    spots: [for (int i = 0; i < vpn.downHistory.length; i++) FlSpot(i.toDouble(), vpn.downHistory[i])],
                     isCurved: true,
-                    curveSmoothness: 0.3,
-                    color: const Color(0xFF00D4FF),
+                    color: CyberColors.cyan,
                     barWidth: 2,
-                    isStrokeCapRound: true,
                     dotData: const FlDotData(show: false),
-                    belowBarData: BarAreaData(show: true, color: const Color(0xFF00D4FF).withValues(alpha: 0.08)),
+                    belowBarData: BarAreaData(show: true, color: CyberColors.cyan.withValues(alpha: 0.12)),
                   ),
                   LineChartBarData(
-                    spots: _uploadSpots,
+                    spots: [for (int i = 0; i < vpn.upHistory.length; i++) FlSpot(i.toDouble(), vpn.upHistory[i])],
                     isCurved: true,
-                    curveSmoothness: 0.3,
-                    color: const Color(0xFF9333EA),
+                    color: CyberColors.violet,
                     barWidth: 2,
-                    isStrokeCapRound: true,
                     dotData: const FlDotData(show: false),
-                    belowBarData: BarAreaData(show: true, color: const Color(0xFF9333EA).withValues(alpha: 0.08)),
+                    belowBarData: BarAreaData(show: true, color: CyberColors.violet.withValues(alpha: 0.10)),
                   ),
                 ],
               ),
@@ -764,89 +520,207 @@ class _MainSuperAppShellState extends State<MainSuperAppShell> with TickerProvid
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildStatusCard() {
+    return CyberCard(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(color: CyberColors.amber.withValues(alpha: 0.12), shape: BoxShape.circle),
+            child: const Icon(CupertinoIcons.shield_slash, color: CyberColors.amber, size: 22),
           ),
-        ),
+          const SizedBox(width: 14),
+          const Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Connection Unencrypted', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700)),
+                SizedBox(height: 2),
+                Text('Tap the power shield above to start your encrypted WireGuard tunnel',
+                    style: TextStyle(color: CyberColors.textSecondary, fontSize: 11)),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
 
-  Widget _buildDisconnectedInfo() {
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 24),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(24),
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 15, sigmaY: 15),
-          child: Container(
-            padding: const EdgeInsets.all(20),
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.05),
-              borderRadius: BorderRadius.circular(24),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.1)),
-            ),
-            child: const Column(
-        children: [
-          Icon(CupertinoIcons.shield_slash, color: Colors.white24, size: 36),
-          SizedBox(height: 8),
-          Text('Your connection is unprotected', style: TextStyle(color: Colors.white54, fontSize: 13)),
-          SizedBox(height: 4),
-              Text('Tap the shield to activate secure tunnel', style: TextStyle(color: Colors.white30, fontSize: 11)),
-            ],
-          ),
-          ),
-        ),
-      ),
-    ).animate().fadeIn(duration: 600.ms);
-  }
-
-  Widget _buildInfoCards() {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 24),
-      child: Row(
-        children: [
-          _buildInfoCard(
-            'PROTOCOL',
-            'WireGuard Secured',
-            CupertinoIcons.lock_fill,
-            _isConnected ? const Color(0xFF22C55E) : Colors.white54,
-          ),
-          const SizedBox(width: 12),
-          _buildInfoCard(
-            _isConnected ? 'DATA USED' : 'KEYSTORE',
-            _isConnected ? '↓${_formatBytes(_totalDownMB)} ↑${_formatBytes(_totalUpMB)}' : 'Hardware AES-256',
-            _isConnected ? CupertinoIcons.graph_square_fill : CupertinoIcons.device_phone_portrait,
-            const Color(0xFF00D4FF),
-          ),
-        ],
-      ),
-    ).animate().fadeIn(delay: 300.ms, duration: 600.ms).slideY(begin: 0.15);
-  }
-
-  Widget _buildInfoCard(String label, String value, IconData icon, Color iconColor) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.all(14),
-        decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.03),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Colors.white.withValues(alpha: 0.05)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(label, style: const TextStyle(color: Colors.white54, fontSize: 10, letterSpacing: 1.5)),
-            const SizedBox(height: 4),
-            Row(
+  Widget _buildInfoRow() {
+    return Row(
+      children: [
+        Expanded(
+          child: CyberCard(
+            padding: const EdgeInsets.all(14),
+            radius: 16,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(icon, color: iconColor, size: 14),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(value, style: TextStyle(color: iconColor == Colors.white54 ? Colors.white70 : Colors.white, fontSize: 12, fontWeight: FontWeight.w600), overflow: TextOverflow.ellipsis),
+                const Text('PROTOCOL', style: TextStyle(color: CyberColors.textMuted, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 1.2)),
+                const SizedBox(height: 5),
+                Row(
+                  children: [
+                    Icon(CupertinoIcons.lock_fill, color: vpn.isConnected ? CyberColors.green : CyberColors.textSecondary, size: 14),
+                    const SizedBox(width: 6),
+                    const Flexible(
+                      child: Text('WireGuard + AWG', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700), overflow: TextOverflow.ellipsis),
+                    ),
+                  ],
                 ),
               ],
             ),
-          ],
+          ),
         ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: CyberCard(
+            padding: const EdgeInsets.all(14),
+            radius: 16,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(vpn.isConnected ? 'TUNNEL TRAFFIC' : 'KEYSTORE',
+                    style: const TextStyle(color: CyberColors.textMuted, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 1.2)),
+                const SizedBox(height: 5),
+                Row(
+                  children: [
+                    Icon(vpn.isConnected ? CupertinoIcons.graph_square_fill : CupertinoIcons.device_phone_portrait,
+                        color: CyberColors.cyan, size: 14),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        vpn.isConnected ? '↓${formatBytes(vpn.totalRx)} ↑${formatBytes(vpn.totalTx)}' : 'Hardware AES-256',
+                        style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  void _openEndpointSheet(BuildContext context) {
+    final current = vpn.config?.endpoint ?? WarpConfig.failoverEndpoints.first;
+    final latencies = <String, int?>{};
+    bool probing = false;
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: CyberColors.surface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          Future<void> probeAll() async {
+            if (probing) return;
+            setSheet(() => probing = true);
+            await Future.wait(WarpConfig.failoverEndpoints.map((ep) async {
+              final parts = ep.split(':');
+              try {
+                final sw = Stopwatch()..start();
+                final s = await Socket.connect(parts[0], 443, timeout: const Duration(seconds: 2));
+                sw.stop();
+                s.destroy();
+                latencies[ep] = sw.elapsedMilliseconds;
+              } catch (_) {
+                latencies[ep] = -1;
+              }
+            }));
+            if (ctx.mounted) setSheet(() => probing = false);
+          }
+
+          return Padding(
+            padding: const EdgeInsets.fromLTRB(20, 14, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(child: Container(width: 40, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2)))),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Cloudflare WARP Endpoints', style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800)),
+                          Text('Switch UDP port if your ISP throttles port 2408', style: TextStyle(color: CyberColors.textSecondary, fontSize: 11)),
+                        ],
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: probing ? null : probeAll,
+                      icon: probing
+                          ? const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2, color: CyberColors.cyan))
+                          : const Icon(CupertinoIcons.speedometer, size: 15, color: CyberColors.cyan),
+                      label: const Text('Test All', style: TextStyle(color: CyberColors.cyan, fontWeight: FontWeight.bold, fontSize: 12)),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: WarpConfig.failoverEndpoints.length,
+                    itemBuilder: (_, i) {
+                      final ep = WarpConfig.failoverEndpoints[i];
+                      final selected = ep == current;
+                      final ms = latencies[ep];
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: CyberCard(
+                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+                          radius: 14,
+                          borderColor: selected ? CyberColors.cyan.withValues(alpha: 0.55) : null,
+                          onTap: () async {
+                            await WarpStorage.setLastGoodEndpoint(ep);
+                            if (vpn.config != null) {
+                              vpn.config = vpn.config!.withEndpoint(ep);
+                            }
+                            if (ctx.mounted) Navigator.pop(ctx);
+                            if (vpn.isConnected) {
+                              await vpn.reconnect();
+                            } else {
+                              vpn.measurePing();
+                            }
+                          },
+                          child: Row(
+                            children: [
+                              Icon(selected ? CupertinoIcons.checkmark_circle_fill : CupertinoIcons.circle,
+                                  color: selected ? CyberColors.cyan : CyberColors.textMuted, size: 18),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(ep, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13)),
+                              ),
+                              if (ms != null)
+                                Text(
+                                  ms > 0 ? '${ms}ms' : 'timeout',
+                                  style: TextStyle(
+                                    color: ms > 0 ? CyberColors.green : CyberColors.red,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }

@@ -1,25 +1,37 @@
 import 'dart:async';
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'warp_storage.dart';
+import 'wifi_security_service.dart';
 
 class AutoProtectionService {
   static StreamSubscription<List<ConnectivityResult>>? _subscription;
+  static String? _lastCheckedSsid;
 
-  /// Start background listener for Wi-Fi / Mobile network transitions
   static void startMonitoring({
-    required Function(String ssid) onUntrustedWifiDetected,
-    required Function() onNetworkChanged,
+    required void Function(String ssid) onUntrustedWifiDetected,
+    required void Function() onNetworkChanged,
   }) {
     _subscription?.cancel();
     _subscription = Connectivity().onConnectivityChanged.listen((results) async {
       onNetworkChanged();
 
-      final isWifi = results.contains(ConnectivityResult.wifi);
-      if (isWifi) {
-        final autoConnect = await WarpStorage.getAutoConnectWifi();
-        if (autoConnect) {
-          onUntrustedWifiDetected("Auto-Shield Wi-Fi");
-        }
+      if (!results.contains(ConnectivityResult.wifi)) {
+        _lastCheckedSsid = null;
+        return;
+      }
+
+      final autoConnect = await WarpStorage.getAutoConnectWifi();
+      if (!autoConnect) return;
+
+      final details = await WifiSecurityService.getNativeWifiDetails();
+      final ssid = (details['ssid'] as String?) ?? 'Wi-Fi';
+      if (ssid == _lastCheckedSsid) return;
+      _lastCheckedSsid = ssid;
+
+      final audit = await WifiSecurityService.scanCurrentNetwork();
+      if (audit.isOpenNetwork || audit.threatLevel != ThreatLevel.secure) {
+        onUntrustedWifiDetected(audit.ssid);
       }
     });
   }

@@ -24,6 +24,9 @@ dependencies:
   wifi_scan: ^0.4.1
   permission_handler: ^11.3.1
   google_mobile_ads: ^5.1.0
+  flutter_map: ^8.3.2
+  latlong2: ^0.10.1
+  geolocator: ^14.0.2
 
 dev_dependencies:
   flutter_test:

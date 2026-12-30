@@ -1,8 +1,12 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_animate/flutter_animate.dart';
-import 'package:wifi_scan/wifi_scan.dart';
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_animate/flutter_animate.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:wifi_scan/wifi_scan.dart';
+
+import 'ui/cyber_theme.dart';
+import 'vpn_controller.dart';
 import 'wifi_security_service.dart';
 
 class WifiScannerScreen extends StatefulWidget {
@@ -23,7 +27,6 @@ class _WifiScannerScreenState extends State<WifiScannerScreen> {
   bool _isScanning = true;
   WifiScanResult? _result;
   List<WiFiAccessPoint> _surroundingNetworks = [];
-
   bool _locationDenied = false;
 
   @override
@@ -43,17 +46,14 @@ class _WifiScannerScreenState extends State<WifiScannerScreen> {
     if (!status.isGranted) {
       status = await Permission.locationWhenInUse.request();
     }
-    
-    if (status.isDenied || status.isPermanentlyDenied) {
-      setState(() => _locationDenied = true);
-    }
 
-    await Future.delayed(const Duration(milliseconds: 1200)); // smooth scanning UX
-    final scan = await WifiSecurityService.scanCurrentNetwork();
-    final surrounding = await WifiSecurityService.scanSurroundingNetworks();
-    
+    final denied = status.isDenied || status.isPermanentlyDenied;
+    final surrounding = denied ? <WiFiAccessPoint>[] : await WifiSecurityService.scanSurroundingNetworks();
+    final scan = await WifiSecurityService.scanCurrentNetwork(scannedAps: surrounding);
+
     if (mounted) {
       setState(() {
+        _locationDenied = denied;
         _result = scan;
         _surroundingNetworks = surrounding;
         _isScanning = false;
@@ -61,16 +61,16 @@ class _WifiScannerScreenState extends State<WifiScannerScreen> {
     }
   }
 
-  Color _getScoreColor(int score) {
-    if (score >= 80) return const Color(0xFF22C55E);
-    if (score >= 50) return const Color(0xFFFBBF24);
-    return const Color(0xFFEF4444);
+  Color _scoreColor(int score) {
+    if (score >= 80) return CyberColors.green;
+    if (score >= 50) return CyberColors.amber;
+    return CyberColors.red;
   }
 
-  String _getScoreLabel(int score) {
-    if (score >= 80) return "SECURE";
-    if (score >= 50) return "MODERATE RISK";
-    return "DANGEROUS";
+  String _scoreLabel(int score) {
+    if (score >= 80) return 'SECURE';
+    if (score >= 50) return 'MODERATE RISK';
+    return 'HIGH RISK';
   }
 
   @override
@@ -80,28 +80,47 @@ class _WifiScannerScreenState extends State<WifiScannerScreen> {
       body: SafeArea(
         child: RefreshIndicator(
           onRefresh: _runScan,
-          color: const Color(0xFF00D4FF),
+          color: CyberColors.cyan,
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 100),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                _buildHeader(),
-                const SizedBox(height: 20),
-                if (_isScanning) _buildScanningCard() else if (_result != null) ...[
-                  _buildRiskGaugeCard(),
-                  const SizedBox(height: 18),
-                  _buildAuditMetrics(),
-                  const SizedBox(height: 20),
-                  _buildActionShieldButton(),
-                  const SizedBox(height: 20),
-                  if (_result!.issues.isNotEmpty) _buildIssuesCard(),
-                  const SizedBox(height: 24),
-                  if (_locationDenied) _buildLocationWarning(),
-                  if (_surroundingNetworks.isNotEmpty) _buildSurroundingNetworksList(),
+                CyberScreenHeader(
+                  title: 'Wi-Fi Audit & Connect',
+                  subtitle: 'Inspect security & join networks in-app',
+                  icon: CupertinoIcons.wifi,
+                  actions: [
+                    IconButton(
+                      onPressed: WifiSecurityService.openWifiSettings,
+                      icon: const Icon(CupertinoIcons.slider_horizontal_3, color: CyberColors.textSecondary, size: 20),
+                      tooltip: 'System Wi-Fi Panel',
+                    ),
+                    IconButton(
+                      onPressed: _isScanning ? null : _runScan,
+                      icon: const Icon(CupertinoIcons.arrow_clockwise, color: CyberColors.cyan, size: 20),
+                      tooltip: 'Rescan',
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                if (_isScanning)
+                  _buildScanningCard()
+                else if (_result != null) ...[
+                  _buildRiskCard(),
+                  const SizedBox(height: 14),
+                  _buildAuditChecks(),
+                  const SizedBox(height: 16),
+                  _buildShieldButton(),
+                  if (_result!.issues.isNotEmpty) ...[
+                    const SizedBox(height: 16),
+                    _buildIssuesCard(),
+                  ],
+                  const SizedBox(height: 22),
+                  if (_locationDenied) _buildLocationPrompt(),
+                  _buildNearbySection(),
                 ],
-                const SizedBox(height: 24),
               ],
             ),
           ),
@@ -110,539 +129,595 @@ class _WifiScannerScreenState extends State<WifiScannerScreen> {
     );
   }
 
-  Widget _buildHeader() {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-      children: [
-        const Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'Wi-Fi Security Scanner',
-              style: TextStyle(
-                fontSize: 20,
-                fontWeight: FontWeight.bold,
-                color: Colors.white,
-                letterSpacing: 0.5,
-              ),
-            ),
-            SizedBox(height: 2),
-            Text(
-              'Analyze network safety before connecting',
-              style: TextStyle(fontSize: 12, color: Color(0xFF9CA3AF)),
-            ),
-          ],
-        ),
-        IconButton(
-          onPressed: _isScanning ? null : _runScan,
-          icon: const Icon(CupertinoIcons.arrow_clockwise, color: Color(0xFF00D4FF), size: 28),
-          tooltip: 'Rescan Network',
-        ),
-      ],
-    );
-  }
-
   Widget _buildScanningCard() {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(vertical: 60, horizontal: 24),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.03),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
-      ),
-      child: Column(
+    return CyberCard(
+      padding: const EdgeInsets.symmetric(vertical: 54, horizontal: 24),
+      child: const Column(
         children: [
-          const SizedBox(
-            width: 70,
-            height: 70,
-            child: CircularProgressIndicator(
-              strokeWidth: 3,
-              color: Color(0xFF00D4FF),
-            ),
+          SizedBox(
+            width: 56,
+            height: 56,
+            child: CircularProgressIndicator(strokeWidth: 3, color: CyberColors.cyan),
           ),
-          const SizedBox(height: 24),
-          const Text(
-            'Scanning Networks...',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Colors.white),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Analyzing encryption and connection security',
+          SizedBox(height: 20),
+          Text('Auditing Network & Radios…', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white)),
+          SizedBox(height: 6),
+          Text(
+            'Checking Wi-Fi encryption, DNS integrity, Evil Twin APs & TLS',
             textAlign: TextAlign.center,
-            style: TextStyle(fontSize: 12, color: Colors.white54),
+            style: TextStyle(fontSize: 12, color: CyberColors.textSecondary),
           ),
         ],
       ),
     ).animate().fadeIn();
   }
 
-  Widget _buildRiskGaugeCard() {
-    final score = _result!.securityScore;
-    final color = _getScoreColor(score);
-    final label = _getScoreLabel(score);
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(22),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.03),
-        borderRadius: BorderRadius.circular(24),
-        border: Border.all(color: color.withValues(alpha: 0.3)),
-        boxShadow: [
-          BoxShadow(
-            color: color.withValues(alpha: 0.1),
-            blurRadius: 30,
-            spreadRadius: 2,
-          ),
-        ],
-      ),
+  Widget _buildRiskCard() {
+    final r = _result!;
+    final color = _scoreColor(r.securityScore);
+    return CyberCard(
+      borderColor: color.withValues(alpha: 0.35),
+      glow: true,
       child: Column(
         children: [
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    _result!.ssid,
-                    style: const TextStyle(
-                      fontSize: 17,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.white,
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(r.ssid, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: Colors.white), overflow: TextOverflow.ellipsis),
+                    const SizedBox(height: 3),
+                    Text(
+                      r.isWifi ? 'Gateway ${r.gatewayIp} • IP ${r.ipAddress}' : 'BSSID: ${r.bssid}',
+                      style: const TextStyle(fontSize: 11, color: CyberColors.textSecondary),
+                      overflow: TextOverflow.ellipsis,
                     ),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    'BSSID: ${_result!.bssid}',
-                    style: const TextStyle(fontSize: 10, color: Colors.white54, letterSpacing: 1.1),
-                  ),
-                ],
+                  ],
+                ),
               ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: color.withValues(alpha: 0.15),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: color.withValues(alpha: 0.4)),
-                ),
-                child: Text(
-                  label,
-                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: color),
-                ),
-              )
+              const SizedBox(width: 8),
+              CyberBadge(label: _scoreLabel(r.securityScore), color: color),
             ],
           ),
-          const SizedBox(height: 24),
-          Stack(
-            alignment: Alignment.center,
+          const SizedBox(height: 18),
+          Row(
             children: [
               SizedBox(
-                width: 140,
-                height: 140,
-                child: CircularProgressIndicator(
-                  value: score / 100.0,
-                  strokeWidth: 10,
-                  backgroundColor: Colors.white10,
-                  valueColor: AlwaysStoppedAnimation<Color>(color),
+                width: 94,
+                height: 94,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    SizedBox(
+                      width: 94,
+                      height: 94,
+                      child: CircularProgressIndicator(
+                        value: r.securityScore / 100.0,
+                        strokeWidth: 8,
+                        backgroundColor: Colors.white10,
+                        valueColor: AlwaysStoppedAnimation<Color>(color),
+                      ),
+                    ),
+                    Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text('${r.securityScore}%', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w900, color: color)),
+                        const Text('SCORE', style: TextStyle(fontSize: 8, color: CyberColors.textMuted, letterSpacing: 1.2)),
+                      ],
+                    ),
+                  ],
                 ),
               ),
-              Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    '$score%',
-                    style: TextStyle(
-                      fontSize: 32,
-                      fontWeight: FontWeight.bold,
-                      color: color,
-                    ),
-                  ),
-                  const Text(
-                    'SAFETY SCORE',
-                    style: TextStyle(
-                      fontSize: 9,
-                      fontWeight: FontWeight.w600,
-                      color: Colors.white54,
-                      letterSpacing: 1.2,
-                    ),
-                  ),
-                ],
+              const SizedBox(width: 18),
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    _radioChip(CupertinoIcons.lock_fill, r.encryptionType),
+                    if (r.bandLabel != null) _radioChip(CupertinoIcons.waveform_path, r.bandLabel!),
+                    if (r.rssi != null) _radioChip(CupertinoIcons.wifi, '${r.rssi} dBm'),
+                    if (r.linkSpeedMbps != null) _radioChip(CupertinoIcons.bolt_fill, '${r.linkSpeedMbps} Mbps'),
+                    if (r.wifiStandard != null) _radioChip(CupertinoIcons.sparkles, r.wifiStandard!),
+                  ],
+                ),
               ),
             ],
           ),
         ],
       ),
-    ).animate().fadeIn(duration: 500.ms).slideY(begin: 0.1);
+    ).animate().fadeIn(duration: 350.ms);
   }
 
-  Widget _buildAuditMetrics() {
-    return Column(
-      children: [
-        _buildMetricItem(
-          icon: CupertinoIcons.lock_fill,
-          title: 'Encryption Type',
-          subtitle: _result!.encryptionType,
-          statusText: _result!.encryptionType.contains('Open') ? 'UNSECURED' : 'PROTECTED',
-          isClean: !_result!.encryptionType.contains('Open'),
-        ),
-        const SizedBox(height: 10),
-        _buildMetricItem(
-          icon: CupertinoIcons.doc_text_search,
-          title: 'DNS Hijack Check',
-          subtitle: _result!.isDnsHijacked ? 'DNS Redirect Detected' : 'Clean & Untampered',
-          statusText: _result!.isDnsHijacked ? 'THREAT' : 'PASS',
-          isClean: !_result!.isDnsHijacked,
-        ),
-        const SizedBox(height: 10),
-        _buildMetricItem(
-          icon: CupertinoIcons.antenna_radiowaves_left_right,
-          title: 'Fake / Rogue AP Check',
-          subtitle: _result!.isRogueAp ? 'Spoofed MAC Address detected' : 'Authentic Access Point',
-          statusText: _result!.isRogueAp ? 'EVIL TWIN' : 'GENUINE',
-          isClean: !_result!.isRogueAp,
-        ),
-        const SizedBox(height: 10),
-        _buildMetricItem(
-          icon: CupertinoIcons.lock_shield_fill,
-          title: 'SSL Interception (MITM)',
-          subtitle: _result!.isSslStripped ? 'SSL Strip proxy detected' : 'Certificates Validated',
-          statusText: _result!.isSslStripped ? 'RISK' : 'SAFE',
-          isClean: !_result!.isSslStripped,
-        ),
-      ],
-    ).animate().fadeIn(delay: 200.ms, duration: 500.ms);
-  }
-
-  Widget _buildMetricItem({
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required String statusText,
-    required bool isClean,
-  }) {
-    final statusColor = isClean ? const Color(0xFF22C55E) : const Color(0xFFEF4444);
-
+  Widget _radioChip(IconData icon, String label) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.025),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
+        color: Colors.white.withValues(alpha: 0.05),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
       ),
       child: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: statusColor.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(icon, color: statusColor, size: 18),
-          ),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: Colors.white,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  style: const TextStyle(fontSize: 11, color: Colors.white54),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-            decoration: BoxDecoration(
-              color: statusColor.withValues(alpha: 0.12),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Text(
-              statusText,
-              style: TextStyle(
-                fontSize: 10,
-                fontWeight: FontWeight.bold,
-                color: statusColor,
-                letterSpacing: 0.8,
-              ),
-            ),
-          )
+          Icon(icon, size: 12, color: CyberColors.cyan),
+          const SizedBox(width: 5),
+          Text(label, style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600)),
         ],
       ),
     );
   }
 
-  Widget _buildActionShieldButton() {
-    final isConnected = widget.isVpnConnected;
+  Widget _buildAuditChecks() {
+    final r = _result!;
+    return Column(
+      children: [
+        _checkTile(
+          CupertinoIcons.lock_fill,
+          'Wireless Encryption',
+          r.encryptionType,
+          r.isOpenNetwork ? 'UNSECURED' : 'PROTECTED',
+          !r.isOpenNetwork,
+        ),
+        const SizedBox(height: 8),
+        _checkTile(
+          CupertinoIcons.doc_text_search,
+          'DNS Integrity',
+          r.isDnsHijacked ? 'DNS anomaly or captive block' : 'Resolving cleanly',
+          r.isDnsHijacked ? 'ISSUE' : 'PASS',
+          !r.isDnsHijacked,
+        ),
+        const SizedBox(height: 8),
+        _checkTile(
+          CupertinoIcons.antenna_radiowaves_left_right,
+          'Evil Twin / Rogue AP',
+          r.isRogueAp ? 'Duplicate open AP or spoofed BSSID' : 'No Evil Twin detected',
+          r.isRogueAp ? 'WARNING' : 'CLEAR',
+          !r.isRogueAp,
+        ),
+        const SizedBox(height: 8),
+        _checkTile(
+          CupertinoIcons.lock_shield_fill,
+          'TLS Certificate Check',
+          r.isSslStripped ? 'TLS interception / captive proxy' : 'Cloudflare 1.1.1.1 cert valid',
+          r.isSslStripped ? 'RISK' : 'SAFE',
+          !r.isSslStripped,
+        ),
+      ],
+    );
+  }
 
+  Widget _checkTile(IconData icon, String title, String subtitle, String badge, bool ok) {
+    final col = ok ? CyberColors.green : CyberColors.red;
+    return CyberCard(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      radius: 16,
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(color: col.withValues(alpha: 0.14), borderRadius: BorderRadius.circular(10)),
+            child: Icon(icon, color: col, size: 17),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(title, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: Colors.white)),
+                const SizedBox(height: 2),
+                Text(subtitle, style: const TextStyle(fontSize: 11, color: CyberColors.textSecondary), overflow: TextOverflow.ellipsis),
+              ],
+            ),
+          ),
+          CyberBadge(label: badge, color: col),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildShieldButton() {
+    final connected = widget.isVpnConnected;
     return Container(
       width: double.infinity,
-      height: 54,
+      height: 52,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(16),
         gradient: LinearGradient(
-          colors: isConnected
-              ? [const Color(0xFF0284C7), const Color(0xFF00D4FF)]
-              : [const Color(0xFF9333EA), const Color(0xFF00D4FF)],
+          colors: connected
+              ? [const Color(0xFF0284C7), CyberColors.cyan]
+              : [CyberColors.violet, CyberColors.cyan],
         ),
-        boxShadow: [
-          BoxShadow(
-            color: const Color(0xFF00D4FF).withValues(alpha: 0.3),
-            blurRadius: 20,
-            offset: const Offset(0, 4),
-          ),
-        ],
+        boxShadow: [BoxShadow(color: CyberColors.cyan.withValues(alpha: 0.25), blurRadius: 18, offset: const Offset(0, 4))],
       ),
-      child: ElevatedButton(
+      child: ElevatedButton.icon(
         onPressed: widget.onAutoShield,
+        icon: Icon(connected ? CupertinoIcons.checkmark_shield_fill : CupertinoIcons.shield_fill, color: Colors.white, size: 19),
+        label: Text(
+          connected ? 'WARP SHIELD ACTIVE' : 'PROTECT THIS NETWORK WITH WARP',
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: Colors.white, letterSpacing: 0.9),
+        ),
         style: ElevatedButton.styleFrom(
           backgroundColor: Colors.transparent,
           shadowColor: Colors.transparent,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(
-              isConnected ? CupertinoIcons.shield_fill : CupertinoIcons.shield,
-              color: Colors.white,
-              size: 20,
-            ),
-            const SizedBox(width: 10),
-            Text(
-              isConnected ? 'VPN SHIELD ACTIVE (PROTECTED)' : 'AUTO-SHIELD WITH WARP VPN',
-              style: const TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.bold,
-                color: Colors.white,
-                letterSpacing: 1.0,
-              ),
-            ),
-          ],
-        ),
       ),
-    ).animate().fadeIn(delay: 300.ms, duration: 500.ms);
+    );
   }
 
   Widget _buildIssuesCard() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFFEF4444).withValues(alpha: 0.08),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFEF4444).withValues(alpha: 0.25)),
-      ),
+    return CyberCard(
+      borderColor: CyberColors.red.withValues(alpha: 0.35),
+      backgroundColor: CyberColors.red.withValues(alpha: 0.08),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Row(
             children: [
-              Icon(CupertinoIcons.exclamationmark_triangle_fill, color: Color(0xFFEF4444), size: 18),
+              Icon(CupertinoIcons.exclamationmark_triangle_fill, color: CyberColors.red, size: 17),
               SizedBox(width: 8),
-              Text(
-                'Security Advisories',
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                  color: Color(0xFFEF4444),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          ..._result!.issues.map(
-            (issue) => Padding(
-              padding: const EdgeInsets.only(bottom: 6),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('• ', style: TextStyle(color: Color(0xFFEF4444), fontSize: 14)),
-                  Expanded(
-                    child: Text(
-                      issue,
-                      style: const TextStyle(fontSize: 11, color: Colors.white70),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildLocationWarning() {
-    return Container(
-      margin: const EdgeInsets.only(bottom: 24),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: const Color(0xFFFBBF24).withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFFFBBF24).withValues(alpha: 0.3)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Icon(CupertinoIcons.location_slash_fill, color: Color(0xFFFBBF24), size: 24),
-              const SizedBox(width: 10),
-              const Expanded(
-                child: Text(
-                  'Location Permission Required',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.bold,
-                    color: Color(0xFFFBBF24),
-                  ),
-                ),
-              ),
+              Text('Security Advisories', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: CyberColors.red)),
             ],
           ),
           const SizedBox(height: 8),
-          const Text(
-            'Android requires Location permissions to scan for nearby Wi-Fi networks. Please enable it in Settings to see surrounding networks.',
-            style: TextStyle(fontSize: 12, color: Colors.white70),
-          ),
-          const SizedBox(height: 12),
-          ElevatedButton(
-            onPressed: () => openAppSettings(),
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFFBBF24).withValues(alpha: 0.2),
-              foregroundColor: const Color(0xFFFBBF24),
-              elevation: 0,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
-            ),
-            child: const Text('Open Settings', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-          ),
+          ..._result!.issues.map((issue) => Padding(
+                padding: const EdgeInsets.only(bottom: 5),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('• ', style: TextStyle(color: CyberColors.red)),
+                    Expanded(child: Text(issue, style: const TextStyle(fontSize: 11, color: Colors.white70, height: 1.4))),
+                  ],
+                ),
+              )),
         ],
       ),
     );
   }
 
-  Widget _buildSurroundingNetworksList() {
+  Widget _buildLocationPrompt() {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 18),
+      child: CyberCard(
+        borderColor: CyberColors.amber.withValues(alpha: 0.35),
+        backgroundColor: CyberColors.amber.withValues(alpha: 0.08),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Icon(CupertinoIcons.location_slash_fill, color: CyberColors.amber, size: 20),
+                SizedBox(width: 8),
+                Text('Location Permission Needed', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: CyberColors.amber)),
+              ],
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'Android requires Location access to scan and connect to nearby Wi-Fi networks.',
+              style: TextStyle(fontSize: 12, color: Colors.white70),
+            ),
+            const SizedBox(height: 10),
+            ElevatedButton(
+              onPressed: openAppSettings,
+              style: ElevatedButton.styleFrom(backgroundColor: CyberColors.amber, foregroundColor: Colors.black),
+              child: const Text('Open App Settings', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNearbySection() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text(
-          'Nearby Wi-Fi Networks',
-          style: TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.bold,
-            color: Colors.white,
-          ),
+        CyberSectionHeader(
+          title: 'Nearby Wi-Fi (${_surroundingNetworks.length})',
+          trailing: const Text('Tap to Connect', style: TextStyle(color: CyberColors.textSecondary, fontSize: 11)),
         ),
-        const SizedBox(height: 12),
-        ..._surroundingNetworks.take(10).map((ap) {
-          final caps = ap.capabilities.toUpperCase();
-          final isWpa3 = caps.contains('WPA3');
-          final isWpa2 = caps.contains('WPA2') || caps.contains('WPA');
-          final isSecure = isWpa3 || isWpa2;
-          
-          final iconColor = isWpa3 ? const Color(0xFF22C55E) 
-                          : isWpa2 ? const Color(0xFF3B82F6) 
-                          : const Color(0xFFEF4444);
-                          
-          final ratingText = isWpa3 ? 'Excellent (WPA3)' 
-                           : isWpa2 ? 'Good (WPA2)' 
-                           : 'Unsafe (Open/WEP)';
-          
-          return Container(
-            margin: const EdgeInsets.only(bottom: 8),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.02),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.05)),
-            ),
+        const SizedBox(height: 10),
+        if (_surroundingNetworks.isEmpty)
+          CyberCard(
             child: Row(
               children: [
-                Icon(
-                  isSecure ? CupertinoIcons.lock_fill : CupertinoIcons.lock_open_fill,
-                  color: iconColor,
-                  size: 24,
-                ),
+                const Icon(CupertinoIcons.wifi_slash, color: CyberColors.textMuted, size: 22),
                 const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        ap.ssid.isNotEmpty ? ap.ssid : 'Hidden Network',
-                        style: const TextStyle(
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.white,
-                        ),
-                        overflow: TextOverflow.ellipsis,
+                const Expanded(
+                  child: Text(
+                    'No nearby Wi-Fi scan results returned yet. Pull down to refresh or open System Wi-Fi.',
+                    style: TextStyle(color: CyberColors.textSecondary, fontSize: 12),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          ..._surroundingNetworks.take(15).map((ap) {
+            final sec = WifiSecurityService.parseSecurity(ap.capabilities);
+            final isOpen = sec == WifiSecurityKind.open || sec == WifiSecurityKind.wep;
+            final col = sec == WifiSecurityKind.wpa3
+                ? CyberColors.green
+                : (isOpen ? CyberColors.red : CyberColors.cyan);
+            final isCurrent = _result?.ssid == ap.ssid && ap.ssid.isNotEmpty;
+            final freqBand = ap.frequency >= 5925 ? '6G' : (ap.frequency >= 4900 ? '5G' : '2.4G');
+
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: CyberCard(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                radius: 16,
+                borderColor: isCurrent ? CyberColors.cyan.withValues(alpha: 0.45) : null,
+                onTap: () => _openConnectSheet(ap, sec),
+                child: Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(9),
+                      decoration: BoxDecoration(color: col.withValues(alpha: 0.14), borderRadius: BorderRadius.circular(11)),
+                      child: Icon(
+                        isOpen ? CupertinoIcons.lock_open_fill : CupertinoIcons.lock_fill,
+                        color: col,
+                        size: 18,
                       ),
-                      const SizedBox(height: 4),
-                      Row(
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: iconColor.withValues(alpha: 0.15),
-                              borderRadius: BorderRadius.circular(4),
-                            ),
-                            child: Text(
-                              ratingText,
-                              style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: iconColor),
-                            ),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  ap.ssid.isNotEmpty ? ap.ssid : 'Hidden Network',
+                                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: Colors.white),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                              if (isCurrent) const CyberBadge(label: 'ACTIVE', color: CyberColors.cyan),
+                            ],
                           ),
-                          const SizedBox(width: 8),
-                          Text(
-                            ap.capabilities.split('-').first,
-                            style: const TextStyle(fontSize: 10, color: Colors.white54),
+                          const SizedBox(height: 4),
+                          Row(
+                            children: [
+                              Text(
+                                WifiSecurityService.securityLabel(sec),
+                                style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: col),
+                              ),
+                              Text(' • $freqBand • ${ap.level} dBm',
+                                  style: const TextStyle(fontSize: 10, color: CyberColors.textSecondary)),
+                            ],
                           ),
                         ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: CyberColors.cyan.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: CyberColors.cyan.withValues(alpha: 0.3)),
+                      ),
+                      child: Text(
+                        isCurrent ? 'Inspect' : 'Connect',
+                        style: const TextStyle(color: CyberColors.cyan, fontSize: 11, fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          }),
+      ],
+    );
+  }
+
+  void _openConnectSheet(WiFiAccessPoint ap, WifiSecurityKind sec) {
+    final ssidController = TextEditingController(text: ap.ssid);
+    final passController = TextEditingController();
+    final needsPassword = sec == WifiSecurityKind.wpa3 ||
+        sec == WifiSecurityKind.wpa2 ||
+        sec == WifiSecurityKind.wpa ||
+        sec == WifiSecurityKind.wep;
+    final isRisky = sec == WifiSecurityKind.open || sec == WifiSecurityKind.wep;
+    bool obscure = true;
+    bool autoShieldAfter = isRisky;
+    bool connecting = false;
+    String? feedback;
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: CyberColors.surface,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setSheet) => Padding(
+          padding: EdgeInsets.fromLTRB(20, 16, 20, MediaQuery.of(ctx).viewInsets.bottom + 26),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Center(
+                child: Container(width: 40, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2))),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(ap.ssid.isNotEmpty ? ap.ssid : 'Hidden Wi-Fi',
+                            style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
+                        const SizedBox(height: 2),
+                        Text('${WifiSecurityService.securityLabel(sec)} • ${ap.level} dBm • ${ap.bssid}',
+                            style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11)),
+                      ],
+                    ),
+                  ),
+                  IconButton(onPressed: () => Navigator.pop(ctx), icon: const Icon(CupertinoIcons.xmark_circle_fill, color: Colors.white38)),
+                ],
+              ),
+              if (isRisky) ...[
+                const SizedBox(height: 12),
+                CyberCard(
+                  padding: const EdgeInsets.all(12),
+                  radius: 14,
+                  borderColor: CyberColors.red.withValues(alpha: 0.4),
+                  backgroundColor: CyberColors.red.withValues(alpha: 0.10),
+                  child: const Row(
+                    children: [
+                      Icon(CupertinoIcons.exclamationmark_shield_fill, color: CyberColors.red, size: 18),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Unencrypted / weak network. Traffic can be sniffed without Secure+ VPN.',
+                          style: TextStyle(color: Colors.white70, fontSize: 11),
+                        ),
                       ),
                     ],
                   ),
                 ),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: [
-                    Row(
-                      children: [
-                        Text(
-                          '${ap.level} dBm',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.bold,
-                            color: Colors.white70,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        Icon(
-                          ap.level > -60 ? CupertinoIcons.wifi
-                          : ap.level > -70 ? CupertinoIcons.wifi
-                          : CupertinoIcons.wifi, 
-                          size: 16, 
-                          color: Colors.white54
-                        ),
-                      ],
-                    ),
-                  ],
+              ],
+              if (ap.ssid.isEmpty) ...[
+                const SizedBox(height: 14),
+                TextField(
+                  controller: ssidController,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: InputDecoration(
+                    labelText: 'Hidden SSID Name',
+                    labelStyle: const TextStyle(color: CyberColors.textSecondary),
+                    filled: true,
+                    fillColor: CyberColors.surfaceRaised,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                  ),
                 ),
               ],
-            ),
-          );
-        }),
-      ],
+              if (needsPassword) ...[
+                const SizedBox(height: 14),
+                TextField(
+                  controller: passController,
+                  obscureText: obscure,
+                  style: const TextStyle(color: Colors.white),
+                  decoration: InputDecoration(
+                    labelText: 'Wi-Fi Password',
+                    labelStyle: const TextStyle(color: CyberColors.textSecondary),
+                    filled: true,
+                    fillColor: CyberColors.surfaceRaised,
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: BorderSide.none),
+                    suffixIcon: IconButton(
+                      icon: Icon(obscure ? CupertinoIcons.eye : CupertinoIcons.eye_slash, color: CyberColors.textSecondary, size: 18),
+                      onPressed: () => setSheet(() => obscure = !obscure),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Auto-activate WARP Shield after joining', style: TextStyle(color: Colors.white, fontSize: 13)),
+                value: autoShieldAfter,
+                activeThumbColor: CyberColors.cyan,
+                onChanged: (v) => setSheet(() => autoShieldAfter = v),
+              ),
+              if (feedback != null) ...[
+                const SizedBox(height: 6),
+                Text(feedback!, style: const TextStyle(color: CyberColors.amber, fontSize: 12)),
+              ],
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton(
+                      onPressed: WifiSecurityService.openWifiSettings,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white70,
+                        side: const BorderSide(color: Colors.white24),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
+                      child: const Text('System Wi-Fi'),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    flex: 2,
+                    child: ElevatedButton(
+                      onPressed: connecting
+                          ? null
+                          : () async {
+                              final targetSsid = ssidController.text.trim();
+                              if (targetSsid.isEmpty) {
+                                setSheet(() => feedback = 'Enter the network SSID');
+                                return;
+                              }
+                              if (needsPassword && passController.text.length < 8 && sec != WifiSecurityKind.wep) {
+                                setSheet(() => feedback = 'WPA/WPA2/WPA3 passwords need at least 8 characters');
+                                return;
+                              }
+                              HapticFeedback.mediumImpact();
+                              setSheet(() {
+                                connecting = true;
+                                feedback = null;
+                              });
+                              try {
+                                final res = await WifiSecurityService.connectToWifi(
+                                  ssid: targetSsid,
+                                  password: passController.text,
+                                  security: sec,
+                                );
+                                if (!ctx.mounted) return;
+                                if (res == 'saved' || res == 'connecting' || res == 'suggested') {
+                                  Navigator.pop(ctx);
+                                  if (mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text('Joining "$targetSsid"…'),
+                                        backgroundColor: CyberColors.surfaceRaised,
+                                      ),
+                                    );
+                                  }
+                                  if (autoShieldAfter && !VpnController.instance.isConnected) {
+                                    VpnController.instance.connect();
+                                  }
+                                  Future.delayed(const Duration(seconds: 2), _runScan);
+                                } else {
+                                  setSheet(() {
+                                    connecting = false;
+                                    feedback = res == 'cancelled'
+                                        ? 'Cancelled in Android network prompt.'
+                                        : 'Status: $res — try System Wi-Fi if needed.';
+                                  });
+                                }
+                              } catch (e) {
+                                if (ctx.mounted) {
+                                  setSheet(() {
+                                    connecting = false;
+                                    feedback = 'Error: $e';
+                                  });
+                                }
+                              }
+                            },
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: CyberColors.cyan,
+                        foregroundColor: Colors.black,
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
+                      child: connecting
+                          ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black))
+                          : const Text('CONNECT NOW', style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 0.8)),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

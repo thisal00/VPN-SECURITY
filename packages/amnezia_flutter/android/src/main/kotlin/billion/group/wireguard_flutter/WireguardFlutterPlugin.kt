@@ -1,336 +1,334 @@
 package billion.group.wireguard_flutter
 
-
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.TrafficStats
+import android.util.Log
 import io.flutter.embedding.engine.plugins.FlutterPlugin
+import io.flutter.embedding.engine.plugins.activity.ActivityAware
+import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.MethodChannel.MethodCallHandler
 import io.flutter.plugin.common.MethodChannel.Result
-import io.flutter.embedding.engine.plugins.activity.ActivityAware
-import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
 import io.flutter.plugin.common.PluginRegistry
-
-import android.app.Activity
-import io.flutter.embedding.android.FlutterActivity
-import android.content.Intent
-import android.content.Context
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
-import android.os.Build
-import android.net.TrafficStats
-import android.util.Log
-import com.beust.klaxon.Klaxon
-import org.amnezia.awg.backend.*
-import org.amnezia.awg.crypto.Key
-import org.amnezia.awg.crypto.KeyPair
-import io.flutter.plugin.common.EventChannel
-import kotlinx.coroutines.*
-import java.util.*
-
-
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import org.amnezia.awg.backend.Backend
+import org.amnezia.awg.backend.BackendException
+import org.amnezia.awg.backend.GoBackend
+import org.amnezia.awg.backend.Tunnel
+import org.amnezia.awg.backend.TunnelActionHandler
+import org.amnezia.awg.crypto.KeyPair
 import java.io.ByteArrayInputStream
-
-/** WireguardFlutterPlugin */
+import java.util.Locale
 
 const val PERMISSIONS_REQUEST_CODE = 10014
 const val METHOD_CHANNEL_NAME = "billion.group.wireguard_flutter/wgcontrol"
 const val METHOD_EVENT_NAME = "billion.group.wireguard_flutter/wgstage"
 
+/**
+ * AmneziaWG / WireGuard bridge.
+ *
+ * Fixes over the original plugin:
+ *  - The plugin is now registered as an ActivityResultListener, so granting the
+ *    system VPN permission is actually detected (previously the first connect
+ *    after granting always failed with "Permissions are not given").
+ *  - initialize() no longer pops the VPN dialog at app start.
+ *  - New methods: requestPermission, generateKeyPair (real Curve25519),
+ *    getTunnelStats (real tunnel rx/tx + last handshake time).
+ *  - All Result callbacks are delivered on the main thread.
+ */
 class WireguardFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
     PluginRegistry.ActivityResultListener {
+
     private lateinit var channel: MethodChannel
     private lateinit var events: EventChannel
-    private lateinit var tunnelName: String
+    private lateinit var context: Context
+    private var tunnelName: String = "WARP_Tunnel"
     private val futureBackend = CompletableDeferred<Backend>()
+    private var backend: Backend? = null
     private var vpnStageSink: EventChannel.EventSink? = null
     private val scope = CoroutineScope(Job() + Dispatchers.Main.immediate)
-    private var backend: Backend? = null
-    private var havePermission = false
-    private lateinit var context: Context
     private var activity: Activity? = null
+    private var activityBinding: ActivityPluginBinding? = null
     private var config: org.amnezia.awg.config.Config? = null
     private var tunnel: WireGuardTunnel? = null
+    private var pendingPermissionResult: Result? = null
     private val TAG = "NVPN"
-    var isVpnChecked = false
+
     companion object {
         private var state: String = "no_connection"
-
-        fun getStatus(): String {
-            return state
-        }
+        fun getStatus(): String = state
     }
+
+    // ---------------------------------------------------------------- Activity
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        this.havePermission =
-            (requestCode == PERMISSIONS_REQUEST_CODE) && (resultCode == Activity.RESULT_OK)
-        return havePermission
+        if (requestCode != PERMISSIONS_REQUEST_CODE) return false
+        val granted = resultCode == Activity.RESULT_OK
+        pendingPermissionResult?.success(granted)
+        pendingPermissionResult = null
+        if (!granted) updateStage("denied")
+        return true
     }
 
-    override fun onAttachedToActivity(activityPluginBinding: ActivityPluginBinding) {
-        this.activity = activityPluginBinding.activity as FlutterActivity
+    private fun attach(binding: ActivityPluginBinding) {
+        activityBinding = binding
+        activity = binding.activity
+        binding.addActivityResultListener(this)
     }
 
-    override fun onDetachedFromActivityForConfigChanges() {
-        this.activity = null
+    private fun detach() {
+        activityBinding?.removeActivityResultListener(this)
+        activityBinding = null
+        activity = null
     }
 
-    override fun onReattachedToActivityForConfigChanges(activityPluginBinding: ActivityPluginBinding) {
-        this.activity = activityPluginBinding.activity as FlutterActivity
-    }
+    override fun onAttachedToActivity(binding: ActivityPluginBinding) = attach(binding)
+    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) = attach(binding)
+    override fun onDetachedFromActivityForConfigChanges() = detach()
+    override fun onDetachedFromActivity() = detach()
 
-    override fun onDetachedFromActivity() {
-        this.activity = null
-    }
+    // ------------------------------------------------------------------ Engine
 
-    override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
-        channel = MethodChannel(flutterPluginBinding.binaryMessenger, METHOD_CHANNEL_NAME)
-        events = EventChannel(flutterPluginBinding.binaryMessenger, METHOD_EVENT_NAME)
-        context = flutterPluginBinding.applicationContext
+    override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        channel = MethodChannel(binding.binaryMessenger, METHOD_CHANNEL_NAME)
+        events = EventChannel(binding.binaryMessenger, METHOD_EVENT_NAME)
+        context = binding.applicationContext
 
         scope.launch(Dispatchers.IO) {
             try {
-                backend = createBackend()
-                futureBackend.complete(backend!!)
+                val b = backend ?: GoBackend(context, NoOpTunnelActionHandler())
+                backend = b
+                futureBackend.complete(b)
             } catch (e: Throwable) {
                 Log.e(TAG, Log.getStackTraceString(e))
+                futureBackend.completeExceptionally(e)
             }
         }
 
         channel.setMethodCallHandler(this)
         events.setStreamHandler(object : EventChannel.StreamHandler {
-            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
-                isVpnChecked = false
-                vpnStageSink = events
+            override fun onListen(arguments: Any?, sink: EventChannel.EventSink?) {
+                vpnStageSink = sink
+                sink?.success(state)
             }
 
             override fun onCancel(arguments: Any?) {
-                isVpnChecked = false
                 vpnStageSink = null
             }
         })
-
     }
 
-    private fun createBackend(): Backend {
-        if (backend == null) {
-            backend = GoBackend(context, NoOpTunnelActionHandler())
-        }
-        return backend as Backend
+    override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
+        channel.setMethodCallHandler(null)
+        events.setStreamHandler(null)
     }
 
-    private fun flutterSuccess(result: Result, o: Any) {
-        scope.launch(Dispatchers.Main) {
-            result.success(o)
-        }
-    }
-
-    private fun flutterError(result: Result, error: String) {
-        scope.launch(Dispatchers.Main) {
-            result.error(error, null, null)
-        }
-    }
-
-    private fun flutterNotImplemented(result: Result) {
-        scope.launch(Dispatchers.Main) {
-            result.notImplemented()
-        }
-    }
+    // ----------------------------------------------------------------- Methods
 
     override fun onMethodCall(call: MethodCall, result: Result) {
-
         when (call.method) {
-            "initialize" -> setupTunnel(call.argument<String>("localizedDescription").toString(), result)
-            "start" -> {
-                connect(call.argument<String>("wgQuickConfig").toString(), result)
-
-                if (!isVpnChecked) {
-                    if (isVpnActive()) {
-                        state = "connected"
-                        isVpnChecked = true
-                        println("VPN is active")
-                    } else {
-                        state = "disconnected"
-                        isVpnChecked = true
-                        println("VPN is not active")
-                    }
+            "initialize" -> {
+                val name = call.argument<String>("localizedDescription") ?: "WARP_Tunnel"
+                if (Tunnel.isNameInvalid(name)) {
+                    result.error("invalid_name", "Invalid tunnel name", null)
+                } else {
+                    tunnelName = name
+                    result.success(null)
                 }
             }
-            "stop" -> {
-                disconnect(result)
+            "requestPermission", "checkPermission" -> requestPermission(result)
+            "hasPermission" -> result.success(GoBackend.VpnService.prepare(context) == null)
+            "start" -> connect(call.argument<String>("wgQuickConfig") ?: "", result)
+            "stop" -> disconnect(result)
+            "stage" -> result.success(getStatus())
+            "refresh" -> refreshStage(result)
+            "generateKeyPair" -> {
+                try {
+                    val kp = KeyPair()
+                    result.success(
+                        mapOf(
+                            "private_key" to kp.privateKey.toBase64(),
+                            "public_key" to kp.publicKey.toBase64()
+                        )
+                    )
+                } catch (e: Throwable) {
+                    result.error("keygen_failed", e.message, null)
+                }
             }
-            "stage" -> {
-                result.success(getStatus())
-            }
-            "checkPermission" -> {
-                checkPermission()
-                result.success(null)
-            }
+            "getTunnelStats" -> getTunnelStats(result)
             "getTrafficStats" -> {
-                getTrafficStats(result)
+                result.success(
+                    mapOf(
+                        "rx" to TrafficStats.getTotalRxBytes(),
+                        "tx" to TrafficStats.getTotalTxBytes()
+                    )
+                )
             }
-            else -> flutterNotImplemented(result)
+            else -> result.notImplemented()
         }
     }
-    private fun isVpnActive(): Boolean {
-        try {
-            val connectivityManager =
-                context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                val activeNetwork = connectivityManager.activeNetwork
-                val networkCapabilities = connectivityManager.getNetworkCapabilities(activeNetwork)
-                return networkCapabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-            } else {
-                return false
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "isVpnActive - ERROR - ${e.message}")
-            return false
+    private fun requestPermission(result: Result) {
+        val intent = GoBackend.VpnService.prepare(context)
+        if (intent == null) {
+            result.success(true)
+            return
         }
-    }
-    private fun updateStage(stage: String?) {
-        scope.launch(Dispatchers.Main) {
-            val updatedStage = stage ?: "no_connection"
-            state = updatedStage
-            vpnStageSink?.success(updatedStage.lowercase(Locale.ROOT))
+        val act = activity
+        if (act == null) {
+            result.error("no_activity", "VPN permission needs a foreground activity", null)
+            return
         }
+        // Only one outstanding request at a time
+        pendingPermissionResult?.success(false)
+        pendingPermissionResult = result
+        act.startActivityForResult(intent, PERMISSIONS_REQUEST_CODE)
     }
-    private fun updateStageFromState(state: Tunnel.State) {
-        scope.launch(Dispatchers.Main) {
-            when (state) {
-                Tunnel.State.UP -> updateStage("connected")
-                Tunnel.State.DOWN -> updateStage("disconnected")
-                else -> updateStage("wait_connection")
-            }
-        }
-    }
-    private fun disconnect(result: Result) {
+
+    private fun refreshStage(result: Result) {
         scope.launch(Dispatchers.IO) {
             try {
-                if (futureBackend.await().runningTunnelNames.isEmpty()) {
-                    updateStage("disconnected")
-                    throw Exception("Tunnel is not running")
-                }
-                updateStage("disconnecting")
-                futureBackend.await().setState(
-                    tunnel(tunnelName) { state ->
-                        scope.launch(Dispatchers.Main) {
-                            Log.i(TAG, "onStateChange - $state")
-                            updateStageFromState(state)
-                        }
-                    }, Tunnel.State.DOWN, config
-                )
-                Log.i(TAG, "Disconnect - success!")
-                flutterSuccess(result, "")
-            } catch (e: BackendException) {
-                Log.e(TAG, "Disconnect - BackendException - ERROR - ${e.reason}", e)
-                flutterError(result, e.reason.toString())
+                val running = futureBackend.await().runningTunnelNames.contains(tunnelName)
+                updateStage(if (running) "connected" else "disconnected")
+                success(result, null)
             } catch (e: Throwable) {
-                Log.e(TAG, "Disconnect - Can't disconnect from tunnel: ${e.message}")
-                flutterError(result, e.message.toString())
+                success(result, null)
             }
+        }
+    }
+
+    private fun getTunnelStats(result: Result) {
+        scope.launch(Dispatchers.IO) {
+            try {
+                val b = futureBackend.await()
+                val t = tunnel
+                if (t == null || !b.runningTunnelNames.contains(tunnelName)) {
+                    success(result, mapOf("running" to false, "rx" to 0L, "tx" to 0L, "handshake" to 0L))
+                    return@launch
+                }
+                val stats = b.getStatistics(t)
+                var handshake = 0L
+                val peerMethod = stats.javaClass.getMethod("peer", org.amnezia.awg.crypto.Key::class.java)
+                for (peer in stats.peers()) {
+                    val ps = peerMethod.invoke(stats, peer) ?: continue
+                    val hs = (ps.javaClass.getMethod("latestHandshakeEpochMillis").invoke(ps) as? Long) ?: 0L
+                    if (hs > handshake) handshake = hs
+                }
+                success(
+                    result,
+                    mapOf(
+                        "running" to true,
+                        "rx" to stats.totalRx(),
+                        "tx" to stats.totalTx(),
+                        "handshake" to handshake
+                    )
+                )
+            } catch (e: Throwable) {
+                Log.e(TAG, "getTunnelStats failed: ${e.message}")
+                success(result, mapOf("running" to false, "rx" to 0L, "tx" to 0L, "handshake" to 0L))
+            }
+        }
+    }
+
+    private fun updateStage(stage: String?) {
+        scope.launch(Dispatchers.Main) {
+            val s = (stage ?: "no_connection").lowercase(Locale.ROOT)
+            state = s
+            vpnStageSink?.success(s)
+        }
+    }
+
+    private fun updateStageFromState(s: Tunnel.State) {
+        when (s) {
+            Tunnel.State.UP -> updateStage("connected")
+            Tunnel.State.DOWN -> updateStage("disconnected")
+            else -> updateStage("wait_connection")
         }
     }
 
     private fun connect(wgQuickConfig: String, result: Result) {
         scope.launch(Dispatchers.IO) {
             try {
-                if (!havePermission) {
-                    checkPermission()
-                    throw Exception("Permissions are not given")
+                if (GoBackend.VpnService.prepare(context) != null) {
+                    updateStage("denied")
+                    throw Exception("VPN permission not granted")
                 }
                 updateStage("prepare")
-                val inputStream = ByteArrayInputStream(wgQuickConfig.toByteArray())
-                config = org.amnezia.awg.config.Config.parse(inputStream)
+                config = org.amnezia.awg.config.Config.parse(ByteArrayInputStream(wgQuickConfig.toByteArray()))
                 updateStage("connecting")
-                futureBackend.await().setState(
-                    tunnel(tunnelName) { state ->
-                        scope.launch(Dispatchers.Main) {
-                            Log.i(TAG, "onStateChange - $state")
-                            updateStageFromState(state)
-                        }
-                    }, Tunnel.State.UP, config
-                )
-                Log.i(TAG, "Connect - success!")
-                flutterSuccess(result, "")
+                futureBackend.await().setState(tunnel(tunnelName), Tunnel.State.UP, config)
+                Log.i(TAG, "Connect - success")
+                success(result, "")
             } catch (e: BackendException) {
-                Log.e(TAG, "Connect - BackendException - ERROR - ${e.reason}", e)
-                flutterError(result, e.reason.toString())
+                Log.e(TAG, "Connect - BackendException ${e.reason}", e)
+                updateStage("disconnected")
+                error(result, e.reason.toString())
             } catch (e: Throwable) {
-                Log.e(TAG, "Connect - Can't connect to tunnel: $e", e)
-                flutterError(result, e.message.toString())
+                Log.e(TAG, "Connect - failed: $e", e)
+                updateStage("disconnected")
+                error(result, e.message ?: e.toString())
             }
         }
     }
 
-    private fun setupTunnel(localizedDescription: String, result: Result) {
+    private fun disconnect(result: Result) {
         scope.launch(Dispatchers.IO) {
-            if (Tunnel.isNameInvalid(localizedDescription)) {
-                flutterError(result, "Invalid Name")
-                return@launch
+            try {
+                val b = futureBackend.await()
+                if (!b.runningTunnelNames.contains(tunnelName)) {
+                    updateStage("disconnected")
+                    success(result, "")
+                    return@launch
+                }
+                updateStage("disconnecting")
+                b.setState(tunnel(tunnelName), Tunnel.State.DOWN, config)
+                success(result, "")
+            } catch (e: BackendException) {
+                error(result, e.reason.toString())
+            } catch (e: Throwable) {
+                error(result, e.message ?: e.toString())
             }
-            tunnelName = localizedDescription
-            checkPermission()
-            result.success(null)
         }
     }
 
-    private fun checkPermission() {
-        val intent = GoBackend.VpnService.prepare(this.activity)
-        if (intent != null) {
-            havePermission = false
-            this.activity?.startActivityForResult(intent, PERMISSIONS_REQUEST_CODE)
-        } else {
-            havePermission = true
-        }
+    private fun success(result: Result, value: Any?) {
+        scope.launch(Dispatchers.Main) { result.success(value) }
     }
 
-    private fun getTrafficStats(result: Result) {
-        try {
-            val rxBytes = TrafficStats.getTotalRxBytes()
-            val txBytes = TrafficStats.getTotalTxBytes()
-            val stats = mapOf(
-                "rx" to rxBytes,
-                "tx" to txBytes
-            )
-            result.success(stats)
-        } catch (e: Exception) {
-            Log.e(TAG, "getTrafficStats error: ${e.message}")
-            result.success(mapOf("rx" to 0L, "tx" to 0L))
-        }
+    private fun error(result: Result, msg: String) {
+        scope.launch(Dispatchers.Main) { result.error(msg, msg, null) }
     }
 
-    override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
-        channel.setMethodCallHandler(null)
-        events.setStreamHandler(null)
-        isVpnChecked = false
-    }
-
-    private fun tunnel(name: String, callback: StateChangeCallback? = null): WireGuardTunnel {
-        if (tunnel == null) {
-            tunnel = WireGuardTunnel(name, callback)
-        }
-        return tunnel as WireGuardTunnel
+    private fun tunnel(name: String): WireGuardTunnel {
+        val t = tunnel
+        if (t != null && t.name == name) return t
+        val created = WireGuardTunnel(name) { s -> updateStageFromState(s) }
+        tunnel = created
+        return created
     }
 }
 
-typealias StateChangeCallback = (Tunnel.State) -> Unit
-
 class WireGuardTunnel(
-    private val name: String, private val onStateChanged: StateChangeCallback? = null
+    private val tunnelName: String,
+    private val onStateChanged: ((Tunnel.State) -> Unit)? = null
 ) : Tunnel {
-
-    override fun getName() = name
-
+    override fun getName() = tunnelName
     override fun onStateChange(newState: Tunnel.State) {
         onStateChanged?.invoke(newState)
     }
-
 }
 
 class NoOpTunnelActionHandler : TunnelActionHandler {
-    override fun runPreUp(commands: Collection<String>) { /* no-op */ }
-    override fun runPostUp(commands: Collection<String>) { /* no-op */ }
-    override fun runPreDown(commands: Collection<String>) { /* no-op */ }
-    override fun runPostDown(commands: Collection<String>) { /* no-op */ }
+    override fun runPreUp(commands: Collection<String>) {}
+    override fun runPostUp(commands: Collection<String>) {}
+    override fun runPreDown(commands: Collection<String>) {}
+    override fun runPostDown(commands: Collection<String>) {}
 }

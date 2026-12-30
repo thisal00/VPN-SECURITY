@@ -1,119 +1,102 @@
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Secure Storage for WARP Keys using Android Hardware Keystore (AES-256 + TEE).
-/// Automatically migrates any legacy plaintext keys from SharedPreferences.
+/// Encrypted storage for the WARP identity (Android Keystore backed) plus
+/// small user preferences.
 class WarpStorage {
   static const _storage = FlutterSecureStorage(
-    aOptions: AndroidOptions(
-      encryptedSharedPreferences: true,
-      resetOnError: true,
-    ),
+    aOptions: AndroidOptions(encryptedSharedPreferences: true, resetOnError: true),
   );
 
+  /// Bumped whenever the stored identity format changes. Identities created by
+  /// the old (broken) registration are discarded automatically.
+  static const _currentConfigVersion = '2';
+
+  static const _keyVersion = 'warp_config_version';
   static const _keyPrivate = 'warp_private_key';
-  static const _keyPublic = 'warp_peer_public_key';
+  static const _keyPublicSelf = 'warp_public_key';
+  static const _keyPeer = 'warp_peer_public_key';
   static const _keyIpv4 = 'warp_local_ipv4';
   static const _keyIpv6 = 'warp_local_ipv6';
   static const _keyEndpoint = 'warp_endpoint';
+  static const _keyDeviceId = 'warp_device_id';
+  static const _keyToken = 'warp_token';
+  static const _identityKeys = [
+    _keyVersion, _keyPrivate, _keyPublicSelf, _keyPeer, _keyIpv4, _keyIpv6, _keyEndpoint, _keyDeviceId, _keyToken,
+  ];
+
   static const _keyKillSwitch = 'warp_kill_switch';
   static const _keyAutoConnectWifi = 'warp_auto_connect_wifi';
   static const _keyDnsMode = 'warp_dns_mode';
+  static const _keyLastEndpoint = 'warp_last_good_endpoint';
 
-  /// Check if this device has already been registered
   static Future<bool> isRegistered() async {
-    final privateKey = await _storage.read(key: _keyPrivate);
-    if (privateKey != null && privateKey.isNotEmpty) return true;
-
-    // Check legacy storage & migrate if present
-    final prefs = await SharedPreferences.getInstance();
-    final legacyKey = prefs.getString(_keyPrivate);
-    if (legacyKey != null && legacyKey.isNotEmpty) {
-      final legacyKeys = {
-        'private_key': legacyKey,
-        'peer_public_key': prefs.getString(_keyPublic) ?? '',
-        'local_ipv4': prefs.getString(_keyIpv4) ?? '',
-        'local_ipv6': prefs.getString(_keyIpv6) ?? '',
-        'endpoint': prefs.getString(_keyEndpoint) ?? '',
-      };
-      await saveKeys(legacyKeys);
-      await prefs.clear();
-      return true;
+    final version = await _storage.read(key: _keyVersion);
+    final pk = await _storage.read(key: _keyPrivate);
+    if (version != _currentConfigVersion) {
+      if (pk != null) await clearKeys(); // legacy / broken identity
+      return false;
     }
-    return false;
+    return pk != null && pk.isNotEmpty;
   }
 
-  /// Save registration keys securely to Android Keystore
   static Future<void> saveKeys(Map<String, String> keys) async {
     await _storage.write(key: _keyPrivate, value: keys['private_key'] ?? '');
-    await _storage.write(key: _keyPublic, value: keys['peer_public_key'] ?? '');
+    await _storage.write(key: _keyPublicSelf, value: keys['public_key'] ?? '');
+    await _storage.write(key: _keyPeer, value: keys['peer_public_key'] ?? '');
     await _storage.write(key: _keyIpv4, value: keys['local_ipv4'] ?? '');
     await _storage.write(key: _keyIpv6, value: keys['local_ipv6'] ?? '');
     await _storage.write(key: _keyEndpoint, value: keys['endpoint'] ?? '');
+    await _storage.write(key: _keyDeviceId, value: keys['device_id'] ?? '');
+    await _storage.write(key: _keyToken, value: keys['token'] ?? '');
+    await _storage.write(key: _keyVersion, value: _currentConfigVersion);
   }
 
-  /// Load saved keys from Secure Keystore
   static Future<Map<String, String>?> loadKeys() async {
-    final privateKey = await _storage.read(key: _keyPrivate);
-    if (privateKey == null || privateKey.isEmpty) {
-      if (await isRegistered()) {
-        return loadKeys();
-      }
-      return null;
-    }
-
+    if (!await isRegistered()) return null;
     return {
-      'private_key': privateKey,
-      'peer_public_key': await _storage.read(key: _keyPublic) ?? '',
+      'private_key': await _storage.read(key: _keyPrivate) ?? '',
+      'public_key': await _storage.read(key: _keyPublicSelf) ?? '',
+      'peer_public_key': await _storage.read(key: _keyPeer) ?? '',
       'local_ipv4': await _storage.read(key: _keyIpv4) ?? '',
       'local_ipv6': await _storage.read(key: _keyIpv6) ?? '',
       'endpoint': await _storage.read(key: _keyEndpoint) ?? '',
     };
   }
 
-  /// Settings: Kill Switch
-  static Future<bool> getKillSwitch() async {
-    final val = await _storage.read(key: _keyKillSwitch);
-    return val == 'true';
-  }
-
-  static Future<void> setKillSwitch(bool enabled) async {
-    await _storage.write(key: _keyKillSwitch, value: enabled.toString());
-  }
-
-  /// Settings: Auto-Connect on Public Wi-Fi
-  static Future<bool> getAutoConnectWifi() async {
-    final val = await _storage.read(key: _keyAutoConnectWifi);
-    return val != 'false'; // default true
-  }
-
-  static Future<void> setAutoConnectWifi(bool enabled) async {
-    await _storage.write(key: _keyAutoConnectWifi, value: enabled.toString());
-  }
-
-  /// Settings: DNS Mode ('standard', 'malware', 'family')
-  static Future<String> getDnsMode() async {
-    return await _storage.read(key: _keyDnsMode) ?? 'malware';
-  }
-
-  static Future<void> setDnsMode(String mode) async {
-    await _storage.write(key: _keyDnsMode, value: mode);
-  }
-
-  /// Clear all saved keys (for re-registration)
+  /// Removes only the WARP identity (settings are kept).
   static Future<void> clearKeys() async {
-    await _storage.deleteAll();
+    for (final k in _identityKeys) {
+      await _storage.delete(key: k);
+    }
     final prefs = await SharedPreferences.getInstance();
-    await prefs.clear();
+    await prefs.remove(_keyLastEndpoint);
+    // legacy plaintext keys from very old builds
+    for (final k in [_keyPrivate, _keyPeer, _keyIpv4, _keyIpv6, _keyEndpoint]) {
+      await prefs.remove(k);
+    }
   }
 
-  static Future<bool> isFirstRun() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool('first_run_completed') != true;
-  }
+  // ---------------------------------------------------------------- settings
 
-  static Future<void> setFirstRun(bool isFirstRun) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('first_run_completed', !isFirstRun);
-  }
+  static Future<bool> getKillSwitch() async => (await _storage.read(key: _keyKillSwitch)) == 'true';
+  static Future<void> setKillSwitch(bool v) => _storage.write(key: _keyKillSwitch, value: '$v');
+
+  /// Auto-connect when joining an *open* (unencrypted) Wi-Fi network.
+  static Future<bool> getAutoConnectWifi() async => (await _storage.read(key: _keyAutoConnectWifi)) != 'false';
+  static Future<void> setAutoConnectWifi(bool v) => _storage.write(key: _keyAutoConnectWifi, value: '$v');
+
+  /// 'malware' | 'family' | 'standard'
+  static Future<String> getDnsMode() async => await _storage.read(key: _keyDnsMode) ?? 'malware';
+  static Future<void> setDnsMode(String mode) => _storage.write(key: _keyDnsMode, value: mode);
+
+  static Future<String?> getLastGoodEndpoint() async =>
+      (await SharedPreferences.getInstance()).getString(_keyLastEndpoint);
+  static Future<void> setLastGoodEndpoint(String e) async =>
+      (await SharedPreferences.getInstance()).setString(_keyLastEndpoint, e);
+
+  static Future<bool> isFirstRun() async =>
+      (await SharedPreferences.getInstance()).getBool('first_run_completed') != true;
+  static Future<void> setFirstRun(bool isFirstRun) async =>
+      (await SharedPreferences.getInstance()).setBool('first_run_completed', !isFirstRun);
 }
