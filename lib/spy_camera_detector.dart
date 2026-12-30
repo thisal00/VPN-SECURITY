@@ -1,32 +1,38 @@
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
 
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
-import 'package:network_info_plus/network_info_plus.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:wifi_scan/wifi_scan.dart';
 
 import 'ui/cyber_theme.dart';
 import 'wifi_security_service.dart';
 
-class LanCameraHit {
+class LanDeviceInfo {
   final String ip;
-  final int port;
-  final String service;
-  final String? banner;
-  const LanCameraHit({required this.ip, required this.port, required this.service, this.banner});
-}
+  final String? mac;
+  final String? vendor;
+  final String? hostname;
+  final List<int> ports;
+  final List<String> banners;
+  final List<String> tags;
+  final bool isSuspectedCamera;
+  final String reason;
 
-class DiscoveryHit {
-  final String ip;
-  final String protocol; // ONVIF | SSDP
-  final String summary;
-  const DiscoveryHit({required this.ip, required this.protocol, required this.summary});
+  const LanDeviceInfo({
+    required this.ip,
+    this.mac,
+    this.vendor,
+    this.hostname,
+    required this.ports,
+    required this.banners,
+    required this.tags,
+    required this.isSuspectedCamera,
+    required this.reason,
+  });
 }
 
 class SpyCameraDetector extends StatefulWidget {
@@ -37,22 +43,24 @@ class SpyCameraDetector extends StatefulWidget {
 }
 
 class _SpyCameraDetectorState extends State<SpyCameraDetector> {
+  static const _native = MethodChannel('com.warpshield.vpn/native');
   static const _sensorStream = EventChannel('com.warpshield.vpn/sensors');
 
   int _mode = 0; // 0: Network & RF Scan, 1: EMF Magnetometer, 2: Signal Proximity
 
-  // Mode 0: Network & RF Scan
+  // Mode 0
   bool _isScanning = false;
   bool _hasScanned = false;
   bool _locationDenied = false;
+  bool _wifiConnected = true;
+  String? _scannedSubnet;
   String _scanStage = '';
-  int _scannedHosts = 0;
   List<WiFiAccessPoint> _allWifi = [];
   List<WiFiAccessPoint> _suspiciousWifi = [];
-  List<DiscoveryHit> _discoveryHits = [];
-  List<LanCameraHit> _lanHits = [];
+  List<LanDeviceInfo> _cameraLanDevices = [];
+  List<LanDeviceInfo> _otherLanDevices = [];
 
-  // Mode 1: Real Hardware EMF Magnetometer
+  // Mode 1: Hardware EMF Magnetometer
   StreamSubscription<dynamic>? _sensorSub;
   bool _hasMagSensor = true;
   double _magUt = 0.0;
@@ -63,7 +71,7 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
   int _emfIdx = 0;
   DateTime? _lastEmfHaptic;
 
-  // Mode 2: Signal Proximity Tracker ("Hot/Cold" RSSI)
+  // Mode 2: Signal Proximity Tracker
   WiFiAccessPoint? _trackedAp;
   bool _trackingActive = false;
   int? _trackedRssi;
@@ -72,9 +80,11 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
 
   static const _cameraSsidSignatures = [
     'cam', 'ipcam', 'hd-', 'ptz', 'v380', 'blink', 'nest', 'ring',
-    'xiaomi', 'hikvision', 'dahua', 'ezviz', 'wyze', 'spy', '720p',
+    'xiaomi', 'hikvision', 'hik-', 'dahua', 'ezviz', 'wyze', 'spy', '720p',
     '1080p', 'tapo', 'reolink', 'yi-', 'arlo', 'eufy', 'imou', 'tuya',
-    'lookcam', 'minicam', 'hdwifi', 'esp32', 'ai-thinker',
+    'lookcam', 'minicam', 'hdwifi', 'esp32', 'ai-thinker', 'icsee', 'xmeye',
+    'yoosee', 'carecam', 'ycc365', 'srihome', 'camhi', 'cloudcam', 'netcam',
+    'smartcam', 'p2p', 'dvr', 'nvr', 'gw_ap', 'mv', 'ipc_',
   ];
 
   static const _cameraMacOui = {
@@ -102,21 +112,17 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
     '60:01:94': 'Espressif / Tuya',
     '10:d5:61': 'Tuya Smart IoT',
     'd4:9e:3b': 'TP-Link Tapo',
+    '50:c7:bf': 'TP-Link IoT',
+    'b0:4e:26': 'TP-Link Tapo',
   };
 
-  static const _cameraPorts = <int, String>{
-    554: 'RTSP Video Stream',
-    8554: 'Alt RTSP Stream',
-    8000: 'Hikvision / IP Cam Control',
-    37777: 'Dahua DVR / Camera',
-    8080: 'HTTP / MJPEG Camera UI',
-    1935: 'RTMP Live Video Feed',
-  };
+  static const _dedicatedCameraPorts = {554, 8554, 8000, 8899, 34567, 37777, 2020, 8800, 5050, 6668, 1935};
 
-  @override
-  void initState() {
-    super.initState();
-  }
+  static const _cameraBannerKeywords = [
+    'cam', 'ipcam', 'netcam', 'rtsp', 'onvif', 'hikvision', 'dahua', 'ezviz',
+    'tapo', 'reolink', 'v380', 'xmeye', 'netsurveillance', 'dvr', 'nvr',
+    'goahead', 'app-webs', 'boa', 'mjpeg', 'webcam', 'surveillance', 'tuya',
+  ];
 
   @override
   void dispose() {
@@ -134,23 +140,22 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
       _sensorSub?.cancel();
       _sensorSub = null;
     }
-    if (m != 2) {
-      _stopProximity();
-    }
+    if (m != 2) _stopProximity();
   }
 
-  // ---------------------------------------------------------------- Mode 0: Network & RF
+  // ---------------------------------------------------------------- Mode 0: RF + Native Wi-Fi LAN
 
   Future<void> _startScan() async {
     setState(() {
       _isScanning = true;
       _hasScanned = false;
       _locationDenied = false;
+      _wifiConnected = true;
+      _scannedSubnet = null;
       _suspiciousWifi = [];
-      _discoveryHits = [];
-      _lanHits = [];
-      _scannedHosts = 0;
-      _scanStage = 'Scanning nearby Wi-Fi camera SSIDs & MAC OUIs…';
+      _cameraLanDevices = [];
+      _otherLanDevices = [];
+      _scanStage = 'Scanning Wi-Fi APs & camera MAC signatures…';
     });
 
     var loc = await Permission.locationWhenInUse.status;
@@ -161,12 +166,7 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
     List<WiFiAccessPoint> wifiHits = [];
     if (!denied) {
       allWifi = await WifiSecurityService.scanSurroundingNetworks();
-      wifiHits = allWifi.where((ap) {
-        final ssidLower = ap.ssid.toLowerCase();
-        final oui = ap.bssid.length >= 8 ? ap.bssid.substring(0, 8).toLowerCase() : '';
-        return _cameraSsidSignatures.any((sig) => ssidLower.contains(sig)) ||
-            _cameraMacOui.containsKey(oui);
-      }).toList();
+      wifiHits = allWifi.where(_isSuspiciousWifiAp).toList();
     }
 
     if (!mounted) return;
@@ -174,142 +174,93 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
       _locationDenied = denied;
       _allWifi = allWifi;
       _suspiciousWifi = wifiHits;
-      _scanStage = 'Broadcasting ONVIF & SSDP camera discovery packets…';
+      _scanStage = 'Scanning room Wi-Fi LAN (ONVIF, SSDP, Hikvision, Dahua, XMeye, Tuya, RTSP)…';
     });
 
-    final discHits = await _discoverOnvifAndSsdp();
+    final lanResult = await _runNativeLanScan();
     if (!mounted) return;
 
     setState(() {
-      _discoveryHits = discHits;
-      _scanStage = 'Probing local Wi-Fi subnet for RTSP & IP camera ports…';
+      _isScanning = false;
+      _hasScanned = true;
+      _wifiConnected = lanResult.$1;
+      _scannedSubnet = lanResult.$2;
+      _cameraLanDevices = lanResult.$3;
+      _otherLanDevices = lanResult.$4;
     });
-
-    final lanHits = await _scanLocalSubnetForCameras();
-
-    if (mounted) {
-      setState(() {
-        _isScanning = false;
-        _hasScanned = true;
-        _lanHits = lanHits;
-      });
-    }
   }
 
-  /// Sends real UDP multicast probes for ONVIF WS-Discovery (port 3702) and
-  /// SSDP/UPnP (port 1900) to catch IP cameras/NVRs on the active LAN.
-  Future<List<DiscoveryHit>> _discoverOnvifAndSsdp() async {
-    final hits = <DiscoveryHit>[];
-    final seen = <String>{};
-    RawDatagramSocket? sock;
+  bool _isSuspiciousWifiAp(WiFiAccessPoint ap) {
+    final ssidLower = ap.ssid.toLowerCase();
+    final oui = ap.bssid.length >= 8 ? ap.bssid.substring(0, 8).toLowerCase() : '';
+    if (_cameraMacOui.containsKey(oui)) return true;
+    if (_cameraSsidSignatures.any((sig) => ssidLower.contains(sig))) return true;
+    final sec = WifiSecurityService.parseSecurity(ap.capabilities);
+    // Strong hidden or unsecured Wi-Fi AP in close proximity (>= -66 dBm)
+    if ((ap.ssid.isEmpty || sec == WifiSecurityKind.open) && ap.level >= -66) return true;
+    return false;
+  }
+
+  Future<(bool, String?, List<LanDeviceInfo>, List<LanDeviceInfo>)> _runNativeLanScan() async {
     try {
-      sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-      sock.broadcastEnabled = true;
+      final raw = await _native.invokeMapMethod<String, dynamic>('scanLanDevices');
+      if (raw == null) return (false, null, <LanDeviceInfo>[], <LanDeviceInfo>[]);
+      final connected = raw['connected'] == true;
+      final subnet = raw['subnet'] as String?;
+      final list = (raw['devices'] as List?) ?? const [];
 
-      const onvifProbe =
-          '<?xml version="1.0" encoding="UTF-8"?>'
-          '<e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" '
-          'xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" '
-          'xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" '
-          'xmlns:dn="http://www.onvif.org/ver10/network/wsdl">'
-          '<e:Header><w:MessageID>uuid:11111111-2222-3333-4444-555555555555</w:MessageID>'
-          '<w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>'
-          '<w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header>'
-          '<e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body>'
-          '</e:Envelope>';
+      final cams = <LanDeviceInfo>[];
+      final others = <LanDeviceInfo>[];
 
-      const ssdpProbe =
-          'M-SEARCH * HTTP/1.1\r\n'
-          'HOST: 239.255.255.250:1900\r\n'
-          'MAN: "ssdp:discover"\r\n'
-          'MX: 2\r\n'
-          'ST: ssdp:all\r\n\r\n';
+      for (final item in list) {
+        if (item is! Map) continue;
+        final ip = (item['ip'] ?? '').toString();
+        final mac = (item['mac'] as String?)?.toLowerCase();
+        final hostname = item['hostname'] as String?;
+        final ports = ((item['ports'] as List?) ?? const []).whereType<num>().map((e) => e.toInt()).toList();
+        final banners = ((item['banners'] as List?) ?? const []).map((e) => e.toString()).toList();
+        final tags = ((item['tags'] as List?) ?? const []).map((e) => e.toString()).toList();
 
-      sock.send(utf8.encode(onvifProbe), InternetAddress('239.255.255.250'), 3702);
-      sock.send(utf8.encode(ssdpProbe), InternetAddress('239.255.255.250'), 1900);
+        final oui = (mac != null && mac.length >= 8) ? mac.substring(0, 8) : '';
+        final vendor = _cameraMacOui[oui];
 
-      final sub = sock.listen((ev) {
-        if (ev != RawSocketEvent.read) return;
-        final dg = sock?.receive();
-        if (dg == null) return;
-        final ip = dg.address.address;
-        final body = utf8.decode(dg.data, allowMalformed: true);
-        final lower = body.toLowerCase();
+        final hasCamPort = ports.any(_dedicatedCameraPorts.contains);
+        final hasCamTag = tags.any((t) =>
+            t == 'ONVIF' || t == 'Hikvision SADP' || t == 'Dahua' || t == 'XMeye/ICSee' || t == 'Tuya IoT');
+        final joinedText = '${banners.join(' ')} ${hostname ?? ''} ${tags.join(' ')}'.toLowerCase();
+        final hasCamBanner = _cameraBannerKeywords.any((k) => joinedText.contains(k));
 
-        final isOnvif = lower.contains('onvif') || lower.contains('networkvideotransmitter') || lower.contains('xaddrs');
-        final isCameraSsdp = _cameraSsidSignatures.any((k) => lower.contains(k)) ||
-            lower.contains('camera') ||
-            lower.contains('nvr') ||
-            lower.contains('dvr') ||
-            lower.contains('rtsp');
-
-        if (isOnvif && seen.add('ONVIF:$ip')) {
-          final xaddr = RegExp(r'https?://[^\s<"]+').firstMatch(body)?.group(0) ?? 'ONVIF Camera Endpoint';
-          hits.add(DiscoveryHit(ip: ip, protocol: 'ONVIF', summary: xaddr));
-        } else if (isCameraSsdp && seen.add('SSDP:$ip')) {
-          final srv = RegExp(r'SERVER:\s*([^\r\n]+)', caseSensitive: false).firstMatch(body)?.group(1) ?? 'UPnP Camera/Media';
-          hits.add(DiscoveryHit(ip: ip, protocol: 'SSDP', summary: srv.trim()));
+        final isCam = hasCamPort || hasCamTag || hasCamBanner || vendor != null;
+        final reasons = <String>[];
+        if (hasCamTag) reasons.add(tags.join(', '));
+        if (hasCamPort) {
+          final hitPorts = ports.where(_dedicatedCameraPorts.contains).join(', ');
+          reasons.add('Camera port(s): $hitPorts');
         }
-      });
+        if (vendor != null) reasons.add('Vendor: $vendor');
+        if (hasCamBanner && reasons.isEmpty) reasons.add('Camera HTTP/RTSP signature');
 
-      await Future.delayed(const Duration(milliseconds: 1800));
-      await sub.cancel();
-    } catch (_) {
-    } finally {
-      sock?.close();
-    }
-    return hits;
-  }
-
-  Future<List<LanCameraHit>> _scanLocalSubnetForCameras() async {
-    final hits = <LanCameraHit>[];
-    String? ip;
-    try {
-      ip = await NetworkInfo().getWifiIP();
-    } catch (_) {}
-    if (ip == null || ip.isEmpty) return hits;
-
-    final parts = ip.split('.');
-    if (parts.length != 4) return hits;
-    final isPrivateLan = (parts[0] == '192' && parts[1] == '168') || parts[0] == '10';
-    if (!isPrivateLan) return hits;
-
-    final prefix = '${parts[0]}.${parts[1]}.${parts[2]}';
-    final myHost = int.tryParse(parts[3]) ?? -1;
-
-    const batchSize = 32;
-    for (int start = 1; start <= 254; start += batchSize) {
-      if (!mounted) break;
-      final end = (start + batchSize - 1).clamp(1, 254);
-      final futures = <Future<void>>[];
-      for (int h = start; h <= end; h++) {
-        if (h == myHost) continue;
-        futures.add(_probeHost('$prefix.$h', hits));
+        final info = LanDeviceInfo(
+          ip: ip,
+          mac: mac,
+          vendor: vendor,
+          hostname: hostname,
+          ports: ports,
+          banners: banners,
+          tags: tags,
+          isSuspectedCamera: isCam,
+          reason: reasons.isNotEmpty ? reasons.join(' • ') : 'Active Wi-Fi LAN host',
+        );
+        if (isCam) {
+          cams.add(info);
+        } else {
+          others.add(info);
+        }
       }
-      await Future.wait(futures);
-      if (mounted) setState(() => _scannedHosts = end);
-    }
-    return hits;
-  }
 
-  Future<void> _probeHost(String ip, List<LanCameraHit> hits) async {
-    for (final entry in _cameraPorts.entries) {
-      try {
-        final socket = await Socket.connect(ip, entry.key, timeout: const Duration(milliseconds: 240));
-        String? banner;
-        if (entry.key == 554 || entry.key == 8554) {
-          socket.write('OPTIONS rtsp://$ip:${entry.key}/ RTSP/1.0\r\nCSeq: 1\r\n\r\n');
-          await socket.flush().timeout(const Duration(milliseconds: 200));
-          final chunk = await socket.first.timeout(const Duration(milliseconds: 260), onTimeout: () => Uint8List(0));
-          if (chunk.isNotEmpty) {
-            final txt = utf8.decode(chunk, allowMalformed: true).split('\n').first.trim();
-            if (txt.isNotEmpty) banner = txt;
-          }
-        }
-        socket.destroy();
-        hits.add(LanCameraHit(ip: ip, port: entry.key, service: entry.value, banner: banner));
-        return;
-      } catch (_) {}
+      return (connected, subnet, cams, others);
+    } catch (_) {
+      return (false, null, <LanDeviceInfo>[], <LanDeviceInfo>[]);
     }
   }
 
@@ -360,7 +311,7 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
     );
   }
 
-  // ---------------------------------------------------------------- Mode 2: Signal Proximity
+  // ---------------------------------------------------------------- Mode 2: Proximity
 
   void _startProximityFor(WiFiAccessPoint ap) {
     _proximityTimer?.cancel();
@@ -377,7 +328,9 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
     _proximityTimer = Timer.periodic(const Duration(seconds: 2), (_) async {
       if (!mounted || !_trackingActive || _trackedAp == null) return;
       final list = await WifiSecurityService.scanSurroundingNetworks();
-      final match = list.where((e) => e.bssid == _trackedAp!.bssid || (e.ssid.isNotEmpty && e.ssid == _trackedAp!.ssid)).firstOrNull;
+      final match = list
+          .where((e) => e.bssid == _trackedAp!.bssid || (e.ssid.isNotEmpty && e.ssid == _trackedAp!.ssid))
+          .firstOrNull;
       if (match != null && mounted) {
         setState(() {
           _prevTrackedRssi = _trackedRssi;
@@ -407,7 +360,7 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
               padding: EdgeInsets.fromLTRB(20, 10, 20, 8),
               child: CyberScreenHeader(
                 title: 'Spy Cam Radar',
-                subtitle: 'Multi-layer RF, ONVIF, LAN & EMF detector',
+                subtitle: 'Wi-Fi CCTV, LAN protocols & EMF detector',
                 icon: CupertinoIcons.video_camera,
                 accent: CyberColors.red,
               ),
@@ -481,14 +434,14 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
   }
 
   Widget _buildNetworkScanView() {
-    final totalHits = _suspiciousWifi.length + _discoveryHits.length + _lanHits.length;
+    final totalHits = _cameraLanDevices.length + _suspiciousWifi.length;
 
     return SingleChildScrollView(
       padding: const EdgeInsets.fromLTRB(20, 14, 20, 100),
       child: Column(
         children: [
           _buildRadarButton(),
-          const SizedBox(height: 22),
+          const SizedBox(height: 20),
           if (_locationDenied)
             Padding(
               padding: const EdgeInsets.only(bottom: 14),
@@ -501,7 +454,7 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
                     const SizedBox(width: 10),
                     const Expanded(
                       child: Text(
-                        'Location denied — Wi-Fi AP matching skipped (ONVIF, SSDP & LAN scan still active).',
+                        'Location denied — Wi-Fi AP scan skipped (LAN CCTV scan still runs if connected to Wi-Fi).',
                         style: TextStyle(color: Colors.white70, fontSize: 11),
                       ),
                     ),
@@ -532,8 +485,8 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
         children: [
           if (_isScanning)
             Container(
-              width: 220,
-              height: 220,
+              width: 215,
+              height: 215,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 border: Border.all(color: CyberColors.red.withValues(alpha: 0.38), width: 2),
@@ -543,8 +496,8 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
                 .scale(begin: const Offset(0.55, 0.55), end: const Offset(1.15, 1.15), duration: 1600.ms)
                 .fadeOut(duration: 1600.ms),
           Container(
-            width: 136,
-            height: 136,
+            width: 132,
+            height: 132,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               gradient: RadialGradient(
@@ -564,7 +517,7 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
             child: Center(
               child: Icon(
                 _isScanning ? CupertinoIcons.waveform_path : CupertinoIcons.search,
-                size: 44,
+                size: 42,
                 color: _isScanning ? Colors.white : CyberColors.textSecondary,
               ).animate(target: _isScanning ? 1 : 0).shimmer(duration: 1.seconds),
             ),
@@ -581,17 +534,17 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
             style: TextStyle(color: CyberColors.textSecondary, fontSize: 13, fontWeight: FontWeight.w800, letterSpacing: 1.8)),
         const SizedBox(height: 14),
         CyberCard(
-          child: Column(
+          child: const Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: const [
-              Text('4-Layer Covert Device Detection', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 13)),
+            children: [
+              Text('Multi-Protocol CCTV & Wi-Fi Cam Discovery', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 13)),
               SizedBox(height: 8),
               Text(
-                '1. Wi-Fi Signatures & 24+ Camera Vendor MAC OUIs\n'
-                '2. ONVIF WS-Discovery & SSDP Multicast Camera Probe\n'
-                '3. LAN Subnet RTSP (554) / Hikvision (8000) / Dahua (37777)\n'
-                '4. Live EMF Magnetometer & RSSI Proximity Tracker (tabs above)',
-                style: TextStyle(color: CyberColors.textSecondary, fontSize: 12, height: 1.55),
+                '• Scans room Wi-Fi LAN directly (even when VPN is ON)\n'
+                '• Detects V380 (8899/5050), ICSee/XMeye (34567/34569), Hikvision (8000/SADP), Dahua (37777/37810), Tapo (2020), Tuya (6666/6668), ONVIF & RTSP (554)\n'
+                '• Lists all active Wi-Fi LAN devices + nearby Wi-Fi APs\n'
+                '• Hardware EMF Magnetometer for non-Wi-Fi hidden lenses',
+                style: TextStyle(color: CyberColors.textSecondary, fontSize: 12, height: 1.5),
               ),
             ],
           ),
@@ -603,177 +556,227 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
   Widget _buildScanningInfo() {
     return Column(
       children: [
-        const Text('DEEP SCANNING ROOM & LAN…',
-            style: TextStyle(color: CyberColors.red, fontSize: 13, fontWeight: FontWeight.w800, letterSpacing: 1.5)),
+        const Text('DEEP SCANNING ROOM WI-FI & LAN…',
+            style: TextStyle(color: CyberColors.red, fontSize: 13, fontWeight: FontWeight.w800, letterSpacing: 1.4)),
         const SizedBox(height: 8),
-        Text(
-          _scannedHosts > 0 ? '$_scanStage ($_scannedHosts/254 hosts)' : _scanStage,
-          style: const TextStyle(color: CyberColors.textSecondary, fontSize: 12),
-          textAlign: TextAlign.center,
-        ),
+        Text(_scanStage, style: const TextStyle(color: CyberColors.textSecondary, fontSize: 12), textAlign: TextAlign.center),
       ],
     );
   }
 
   Widget _buildResults(int totalHits) {
-    if (totalHits == 0) {
-      return Column(
-        children: [
-          CyberCard(
-            borderColor: CyberColors.green.withValues(alpha: 0.35),
-            backgroundColor: CyberColors.green.withValues(alpha: 0.08),
-            child: Column(
-              children: [
-                const Icon(CupertinoIcons.checkmark_shield_fill, color: CyberColors.green, size: 42),
-                const SizedBox(height: 10),
-                const Text('NO NETWORK CAMERAS FOUND', style: TextStyle(color: CyberColors.green, fontWeight: FontWeight.w800, fontSize: 14)),
-                const SizedBox(height: 6),
-                const Text(
-                  'No matching Wi-Fi camera APs, ONVIF/SSDP responders, or open RTSP/NVR ports detected. Use the EMF Sensor tab to sweep walls/mirrors for offline pinhole cameras.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white70, fontSize: 12, height: 1.45),
-                ),
-                const SizedBox(height: 12),
-                OutlinedButton.icon(
-                  onPressed: () => _switchMode(1),
-                  icon: const Icon(CupertinoIcons.waveform_path_ecg, size: 16),
-                  label: const Text('Switch to EMF Sensor'),
-                  style: OutlinedButton.styleFrom(foregroundColor: CyberColors.cyan, side: BorderSide(color: CyberColors.cyan.withValues(alpha: 0.5))),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 14),
-          TextButton.icon(
-            onPressed: _startScan,
-            icon: const Icon(CupertinoIcons.refresh, color: CyberColors.cyan),
-            label: const Text('Scan Again', style: TextStyle(color: CyberColors.cyan, fontWeight: FontWeight.bold)),
-          ),
-        ],
-      ).animate().fadeIn();
-    }
-
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (!_wifiConnected)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 12),
+            child: CyberCard(
+              borderColor: CyberColors.amber.withValues(alpha: 0.35),
+              backgroundColor: CyberColors.amber.withValues(alpha: 0.08),
+              child: const Row(
+                children: [
+                  Icon(CupertinoIcons.wifi_slash, color: CyberColors.amber, size: 19),
+                  SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Not connected to Wi-Fi — connect your phone to the room Wi-Fi router so we can scan CCTV cameras paired to that router.',
+                      style: TextStyle(color: Colors.white70, fontSize: 11, height: 1.4),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+        // Top summary banner
         CyberCard(
-          borderColor: CyberColors.red.withValues(alpha: 0.45),
-          backgroundColor: CyberColors.red.withValues(alpha: 0.10),
+          borderColor: (totalHits > 0 ? CyberColors.red : CyberColors.green).withValues(alpha: 0.4),
+          backgroundColor: (totalHits > 0 ? CyberColors.red : CyberColors.green).withValues(alpha: 0.09),
           child: Row(
             children: [
-              const Icon(CupertinoIcons.exclamationmark_triangle_fill, color: CyberColors.red, size: 26),
+              Icon(
+                totalHits > 0 ? CupertinoIcons.exclamationmark_triangle_fill : CupertinoIcons.checkmark_shield_fill,
+                color: totalHits > 0 ? CyberColors.red : CyberColors.green,
+                size: 28,
+              ),
               const SizedBox(width: 12),
               Expanded(
-                child: Text(
-                  '$totalHits camera / streaming target${totalHits == 1 ? '' : 's'} detected',
-                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      totalHits > 0
+                          ? '$totalHits SUSPECTED CAMERA${totalHits == 1 ? '' : 'S'} FOUND'
+                          : 'NO OBVIOUS CAMERA PORTS FOUND',
+                      style: TextStyle(
+                        color: totalHits > 0 ? CyberColors.red : CyberColors.green,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 13,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _wifiConnected
+                          ? 'Scanned ${_scannedSubnet ?? 'Wi-Fi LAN'} • ${_cameraLanDevices.length + _otherLanDevices.length} LAN host(s) • ${_allWifi.length} Wi-Fi AP(s)'
+                          : 'Wi-Fi AP scan only (${_allWifi.length} nearby APs)',
+                      style: const TextStyle(color: Colors.white70, fontSize: 11),
+                    ),
+                  ],
                 ),
               ),
             ],
           ),
         ),
-        if (_discoveryHits.isNotEmpty) ...[
-          const SizedBox(height: 16),
-          const CyberSectionHeader(title: 'ONVIF / SSDP Broadcast Responders'),
+
+        // 1. Suspected LAN Cameras
+        if (_cameraLanDevices.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          CyberSectionHeader(title: 'Suspected CCTV / IP Cameras (${_cameraLanDevices.length})'),
           const SizedBox(height: 8),
-          ..._discoveryHits.map((d) => Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: CyberCard(
-                  padding: const EdgeInsets.all(14),
-                  radius: 16,
-                  child: Row(
-                    children: [
-                      const Icon(CupertinoIcons.antenna_radiowaves_left_right, color: CyberColors.red, size: 20),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(d.ip, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 14)),
-                            Text(d.summary, style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11), overflow: TextOverflow.ellipsis),
-                          ],
-                        ),
-                      ),
-                      CyberBadge(label: d.protocol, color: CyberColors.red),
-                    ],
-                  ),
-                ),
-              )),
+          ..._cameraLanDevices.map((d) => _buildLanDeviceCard(d, isCamera: true)),
         ],
-        if (_lanHits.isNotEmpty) ...[
-          const SizedBox(height: 16),
-          const CyberSectionHeader(title: 'Open LAN Camera / RTSP Ports'),
-          const SizedBox(height: 8),
-          ..._lanHits.map((hit) => Padding(
-                padding: const EdgeInsets.only(bottom: 8),
-                child: CyberCard(
-                  padding: const EdgeInsets.all(14),
-                  radius: 16,
-                  child: Row(
-                    children: [
-                      const Icon(CupertinoIcons.videocam_fill, color: CyberColors.red, size: 20),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text('${hit.ip}:${hit.port}', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 14)),
-                            Text(hit.banner != null ? '${hit.service} • ${hit.banner}' : hit.service,
-                                style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11), overflow: TextOverflow.ellipsis),
-                          ],
-                        ),
-                      ),
-                      const CyberBadge(label: 'LAN CAM', color: CyberColors.red),
-                    ],
-                  ),
-                ),
-              )),
-        ],
+
+        // 2. Suspicious Wi-Fi APs
         if (_suspiciousWifi.isNotEmpty) ...[
-          const SizedBox(height: 16),
-          const CyberSectionHeader(title: 'Suspicious Wi-Fi Broadcasts'),
+          const SizedBox(height: 18),
+          CyberSectionHeader(title: 'Suspicious Wi-Fi Broadcasts (${_suspiciousWifi.length})'),
           const SizedBox(height: 8),
-          ..._suspiciousWifi.map((ap) {
-            final oui = ap.bssid.length >= 8 ? ap.bssid.substring(0, 8).toLowerCase() : '';
-            final vendor = _cameraMacOui[oui];
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: CyberCard(
-                padding: const EdgeInsets.all(14),
-                radius: 16,
-                onTap: () => _startProximityFor(ap),
-                child: Row(
-                  children: [
-                    const Icon(CupertinoIcons.camera_fill, color: CyberColors.red, size: 20),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(ap.ssid.isNotEmpty ? ap.ssid : 'Hidden SSID',
-                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 14)),
-                          Text('MAC ${ap.bssid}${vendor != null ? ' • $vendor' : ''} • ${ap.level} dBm',
-                              style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11)),
-                        ],
-                      ),
-                    ),
-                    const CyberBadge(label: 'TRACK', color: CyberColors.cyan),
-                  ],
+          ..._suspiciousWifi.map((ap) => _buildWifiApCard(ap, highlight: true)),
+        ],
+
+        // 3. All Other Active LAN Hosts (so user sees every device on their room Wi-Fi!)
+        if (_otherLanDevices.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          CyberSectionHeader(title: 'All Active Wi-Fi LAN Devices (${_otherLanDevices.length})'),
+          const SizedBox(height: 8),
+          ..._otherLanDevices.map((d) => _buildLanDeviceCard(d, isCamera: false)),
+        ],
+
+        // 4. All Nearby Wi-Fi APs (with Track option)
+        if (_allWifi.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          CyberSectionHeader(title: 'Nearby Wi-Fi Signals (${_allWifi.length})'),
+          const SizedBox(height: 8),
+          ..._allWifi.take(12).map((ap) => _buildWifiApCard(ap, highlight: false)),
+        ],
+
+        const SizedBox(height: 16),
+        Center(
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              TextButton.icon(
+                onPressed: _startScan,
+                icon: const Icon(CupertinoIcons.refresh, color: CyberColors.cyan),
+                label: const Text('Scan Again', style: TextStyle(color: CyberColors.cyan, fontWeight: FontWeight.bold)),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: () => _switchMode(1),
+                icon: const Icon(CupertinoIcons.waveform_path_ecg, size: 15),
+                label: const Text('EMF Sweep'),
+                style: OutlinedButton.styleFrom(
+                  foregroundColor: Colors.white70,
+                  side: const BorderSide(color: Colors.white24),
                 ),
               ),
-            );
-          }),
-        ],
-        const SizedBox(height: 14),
-        Center(
-          child: TextButton.icon(
-            onPressed: _startScan,
-            icon: const Icon(CupertinoIcons.refresh, color: CyberColors.cyan),
-            label: const Text('Scan Again', style: TextStyle(color: CyberColors.cyan, fontWeight: FontWeight.bold)),
+            ],
           ),
         ),
       ],
     ).animate().fadeIn();
+  }
+
+  Widget _buildLanDeviceCard(LanDeviceInfo d, {required bool isCamera}) {
+    final col = isCamera ? CyberColors.red : CyberColors.cyan;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: CyberCard(
+        padding: const EdgeInsets.all(14),
+        radius: 16,
+        borderColor: isCamera ? CyberColors.red.withValues(alpha: 0.45) : null,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(color: col.withValues(alpha: 0.14), shape: BoxShape.circle),
+                  child: Icon(isCamera ? CupertinoIcons.videocam_fill : CupertinoIcons.device_laptop, color: col, size: 18),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        d.hostname != null && d.hostname!.isNotEmpty ? '${d.ip} (${d.hostname})' : d.ip,
+                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 13),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        d.mac != null ? 'MAC ${d.mac}${d.vendor != null ? ' • ${d.vendor}' : ''}' : d.reason,
+                        style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                CyberBadge(label: isCamera ? 'CAMERA' : 'HOST', color: col),
+              ],
+            ),
+            if (d.ports.isNotEmpty || d.banners.isNotEmpty || isCamera) ...[
+              const SizedBox(height: 8),
+              if (isCamera)
+                Text(d.reason, style: const TextStyle(color: CyberColors.red, fontSize: 11, fontWeight: FontWeight.w600)),
+              if (d.ports.isNotEmpty)
+                Text('Open ports: ${d.ports.join(', ')}',
+                    style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11)),
+              if (d.banners.isNotEmpty)
+                Text(d.banners.take(2).join(' | '),
+                    style: const TextStyle(color: Colors.white70, fontSize: 10), maxLines: 2, overflow: TextOverflow.ellipsis),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWifiApCard(WiFiAccessPoint ap, {required bool highlight}) {
+    final oui = ap.bssid.length >= 8 ? ap.bssid.substring(0, 8).toLowerCase() : '';
+    final vendor = _cameraMacOui[oui];
+    final col = highlight ? CyberColors.red : CyberColors.cyan;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: CyberCard(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        radius: 15,
+        borderColor: highlight ? CyberColors.red.withValues(alpha: 0.4) : null,
+        onTap: () => _startProximityFor(ap),
+        child: Row(
+          children: [
+            Icon(highlight ? CupertinoIcons.camera_fill : CupertinoIcons.wifi, color: col, size: 18),
+            const SizedBox(width: 11),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(ap.ssid.isNotEmpty ? ap.ssid : 'Hidden SSID',
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13),
+                      overflow: TextOverflow.ellipsis),
+                  Text('MAC ${ap.bssid}${vendor != null ? ' • $vendor' : ''} • ${ap.level} dBm',
+                      style: const TextStyle(color: CyberColors.textSecondary, fontSize: 10),
+                      overflow: TextOverflow.ellipsis),
+                ],
+              ),
+            ),
+            const CyberBadge(label: 'TRACK', color: CyberColors.cyan),
+          ],
+        ),
+      ),
+    );
   }
 
   // ---------------------------------------------------------------- Mode 1 UI: EMF
@@ -887,22 +890,19 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
             ),
           ),
           const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  onPressed: _calibrateBaseline,
-                  icon: const Icon(CupertinoIcons.tuningfork, size: 16),
-                  label: const Text('Calibrate Room Baseline', style: TextStyle(fontWeight: FontWeight.w700)),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: CyberColors.cyan,
-                    foregroundColor: Colors.black,
-                    padding: const EdgeInsets.symmetric(vertical: 13),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                  ),
-                ),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: _calibrateBaseline,
+              icon: const Icon(CupertinoIcons.tuningfork, size: 16),
+              label: const Text('Calibrate Room Baseline', style: TextStyle(fontWeight: FontWeight.w700)),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: CyberColors.cyan,
+                foregroundColor: Colors.black,
+                padding: const EdgeInsets.symmetric(vertical: 13),
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
               ),
-            ],
+            ),
           ),
           const SizedBox(height: 12),
           CyberCard(
@@ -942,7 +942,7 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
                       style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w800)),
                   const SizedBox(height: 6),
                   const Text(
-                    'Pick a suspicious AP below (or scan first) to track its live RSSI dBm as you walk closer to the hidden transmitter.',
+                    'Pick any Wi-Fi AP below to track its live RSSI dBm as you walk closer to the hidden transmitter.',
                     textAlign: TextAlign.center,
                     style: TextStyle(color: CyberColors.textSecondary, fontSize: 12),
                   ),
@@ -962,7 +962,7 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
               const SizedBox(height: 16),
               const CyberSectionHeader(title: 'Select Target Signal'),
               const SizedBox(height: 8),
-              ..._allWifi.take(10).map((ap) => Padding(
+              ..._allWifi.take(12).map((ap) => Padding(
                     padding: const EdgeInsets.only(bottom: 8),
                     child: CyberCard(
                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),

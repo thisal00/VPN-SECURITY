@@ -13,6 +13,7 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiInfo
@@ -34,16 +35,28 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.sqrt
 
 /**
  * Native bridge for:
  *  - cross-app hardening (FLAG_SECURE screen privacy, tapjacking protection, sensitive clipboard)
  *  - real hardware sensors (magnetometer EMF µT, compass heading degrees, ambient lux)
+ *  - Wi-Fi-bound LAN & CCTV discovery (ONVIF, SSDP, mDNS, XMeye, Hikvision SADP, Dahua, Tuya + TCP banners)
  *  - real cell tower / radio telemetry from TelephonyManager
- *  - detailed current Wi-Fi radio info (RSSI, link speed, frequency)
- *  - joining a Wi-Fi network from inside the app
+ *  - detailed current Wi-Fi radio info & in-app Wi-Fi connection
  */
 class MainActivity : FlutterActivity() {
 
@@ -191,6 +204,7 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "getCellInfo" -> getCellInfo(result)
                 "getWifiDetails" -> getWifiDetails(result)
+                "scanLanDevices" -> scanLanDevices(result)
                 "connectWifi" -> connectWifi(
                     call.argument<String>("ssid") ?: "",
                     call.argument<String>("password") ?: "",
@@ -228,6 +242,298 @@ class MainActivity : FlutterActivity() {
             }
         } catch (_: Throwable) {
             result.error("native_error", "Native operation failed", null)
+        }
+    }
+
+    // ------------------------------------------------------------------- LAN & CCTV Scanner
+
+    private fun findWifiNetwork(): Pair<Network?, String?> {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        @Suppress("DEPRECATION")
+        for (net in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                val lp = cm.getLinkProperties(net)
+                val ip = lp?.linkAddresses
+                    ?.map { it.address }
+                    ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
+                    ?.hostAddress
+                return Pair(net, ip)
+            }
+        }
+        return Pair(null, null)
+    }
+
+    private fun readArpTable(): Map<String, String> {
+        val map = HashMap<String, String>()
+        try {
+            val f = File("/proc/net/arp")
+            if (!f.canRead()) return map
+            f.bufferedReader().useLines { lines ->
+                lines.drop(1).forEach { line ->
+                    val parts = line.trim().split(Regex("\\s+"))
+                    if (parts.size >= 4) {
+                        val ip = parts[0]
+                        val mac = parts[3].lowercase()
+                        if (mac != "00:00:00:00:00:00" && mac.length == 17) {
+                            map[ip] = mac
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+        return map
+    }
+
+    private fun scanLanDevices(result: MethodChannel.Result) {
+        Executors.newSingleThreadExecutor().execute {
+            try {
+                val (wifiNet, localIp) = findWifiNetwork()
+                if (wifiNet == null || localIp == null) {
+                    main.post {
+                        result.success(mapOf(
+                            "connected" to false,
+                            "localIp" to null,
+                            "devices" to emptyList<Any>()
+                        ))
+                    }
+                    return@execute
+                }
+
+                val parts = localIp.split(".")
+                if (parts.size != 4) {
+                    main.post { result.success(mapOf("connected" to false, "devices" to emptyList<Any>())) }
+                    return@execute
+                }
+                val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
+                val myHost = parts[3].toIntOrNull() ?: -1
+
+                val openPortsByIp = ConcurrentHashMap<String, MutableList<Int>>()
+                val bannersByIp = ConcurrentHashMap<String, MutableList<String>>()
+                val tagsByIp = ConcurrentHashMap<String, MutableSet<String>>()
+
+                fun addTag(ip: String, tag: String) {
+                    tagsByIp.computeIfAbsent(ip) { Collections.synchronizedSet(LinkedHashSet()) }.add(tag)
+                }
+                fun addBanner(ip: String, b: String) {
+                    if (b.isBlank()) return
+                    bannersByIp.computeIfAbsent(ip) { Collections.synchronizedList(ArrayList()) }.add(b)
+                }
+
+                // 1) Multi-protocol CCTV UDP discovery bound to Wi-Fi network (bypasses VPN!)
+                val udpThread = Thread {
+                    runUdpCameraDiscovery(wifiNet, prefix, ::addTag, ::addBanner)
+                }
+                udpThread.start()
+
+                // 2) Fast parallel TCP scan of 254 LAN hosts across 15 CCTV/IoT/Web ports
+                val cctvPorts = listOf(554, 8554, 8000, 8899, 34567, 37777, 2020, 8800, 5000, 5050, 6668, 8080, 8081, 81, 80, 443)
+                val pool = Executors.newFixedThreadPool(48)
+                for (h in 1..254) {
+                    if (h == myHost) continue
+                    val targetIp = "$prefix.$h"
+                    pool.submit {
+                        for (port in cctvPorts) {
+                            try {
+                                val sock = wifiNet.socketFactory.createSocket()
+                                try {
+                                    sock.soTimeout = 450
+                                    sock.connect(InetSocketAddress(targetIp, port), 500)
+                                    openPortsByIp.computeIfAbsent(targetIp) {
+                                        Collections.synchronizedList(ArrayList())
+                                    }.add(port)
+                                    probeBanner(sock, targetIp, port, ::addBanner)
+                                } finally {
+                                    try { sock.close() } catch (_: Throwable) {}
+                                }
+                            } catch (_: Throwable) {}
+                        }
+                    }
+                }
+                pool.shutdown()
+                pool.awaitTermination(12, TimeUnit.SECONDS)
+                try { udpThread.join(2500) } catch (_: Throwable) {}
+
+                val arp = readArpTable()
+                val allIps = LinkedHashSet<String>().apply {
+                    addAll(openPortsByIp.keys)
+                    addAll(tagsByIp.keys)
+                    addAll(arp.keys.filter { it.startsWith("$prefix.") && it != localIp })
+                }
+
+                val devices = allIps.map { ip ->
+                    val ports = (openPortsByIp[ip] ?: emptyList()).distinct().sorted()
+                    val banners = (bannersByIp[ip] ?: emptyList()).distinct()
+                    val tags = (tagsByIp[ip] ?: emptySet()).toList()
+                    val mac = arp[ip]
+                    val hostName = try {
+                        val addr = InetAddress.getByName(ip)
+                        val hn = addr.canonicalHostName
+                        if (hn != ip) hn else null
+                    } catch (_: Throwable) { null }
+
+                    mapOf(
+                        "ip" to ip,
+                        "mac" to mac,
+                        "hostname" to hostName,
+                        "ports" to ports,
+                        "banners" to banners,
+                        "tags" to tags
+                    )
+                }.sortedBy { ip ->
+                    ip["ip"].toString().split(".").lastOrNull()?.toIntOrNull() ?: 999
+                }
+
+                main.post {
+                    result.success(mapOf(
+                        "connected" to true,
+                        "localIp" to localIp,
+                        "subnet" to "$prefix.0/24",
+                        "devices" to devices
+                    ))
+                }
+            } catch (_: Throwable) {
+                main.post {
+                    result.success(mapOf("connected" to false, "devices" to emptyList<Any>()))
+                }
+            }
+        }
+    }
+
+    private fun probeBanner(
+        sock: Socket,
+        ip: String,
+        port: Int,
+        addBanner: (String, String) -> Unit
+    ) {
+        try {
+            if (port == 554 || port == 8554) {
+                val out = sock.getOutputStream()
+                out.write("OPTIONS rtsp://$ip:$port/ RTSP/1.0\r\nCSeq: 1\r\n\r\n".toByteArray())
+                out.flush()
+                val reader = BufferedReader(InputStreamReader(sock.getInputStream()))
+                val line = reader.readLine()
+                if (!line.isNullOrBlank()) addBanner(ip, "RTSP: ${line.take(60)}")
+            } else if (port == 80 || port == 81 || port == 8080 || port == 8081 || port == 8800 || port == 8899 || port == 5000) {
+                val out = sock.getOutputStream()
+                out.write("GET / HTTP/1.0\r\nHost: $ip\r\nConnection: close\r\n\r\n".toByteArray())
+                out.flush()
+                val buf = ByteArray(1536)
+                val read = sock.getInputStream().read(buf)
+                if (read > 0) {
+                    val txt = String(buf, 0, read, Charsets.UTF_8)
+                    Regex("Server:\\s*([^\\r\\n]+)", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.getOrNull(1)?.let {
+                        addBanner(ip, "Server: ${it.trim().take(50)}")
+                    }
+                    Regex("WWW-Authenticate:\\s*([^\\r\\n]+)", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.getOrNull(1)?.let {
+                        addBanner(ip, "Auth: ${it.trim().take(50)}")
+                    }
+                    Regex("<title>\\s*([^<]{1,60})\\s*</title>", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.getOrNull(1)?.let {
+                        addBanner(ip, "Title: ${it.trim()}")
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun runUdpCameraDiscovery(
+        wifiNet: Network,
+        subnetPrefix: String,
+        addTag: (String, String) -> Unit,
+        addBanner: (String, String) -> Unit
+    ) {
+        val sockets = mutableListOf<DatagramSocket>()
+        try {
+            val probeSock = DatagramSocket()
+            probeSock.broadcast = true
+            probeSock.soTimeout = 350
+            wifiNet.bindSocket(probeSock)
+            sockets.add(probeSock)
+
+            // 1. ONVIF WS-Discovery (port 3702)
+            val onvif = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>" +
+                "<e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\" " +
+                "xmlns:w=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" " +
+                "xmlns:d=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\" " +
+                "xmlns:dn=\"http://www.onvif.org/ver10/network/wsdl\">" +
+                "<e:Header><w:MessageID>uuid:11111111-2222-3333-4444-555555555555</w:MessageID>" +
+                "<w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To>" +
+                "<w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header>" +
+                "<e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>").toByteArray()
+            probeSock.send(DatagramPacket(onvif, onvif.size, InetAddress.getByName("239.255.255.250"), 3702))
+
+            // 2. SSDP / UPnP (port 1900)
+            val ssdp = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n".toByteArray()
+            probeSock.send(DatagramPacket(ssdp, ssdp.size, InetAddress.getByName("239.255.255.250"), 1900))
+
+            // 3. Hikvision SADP inquiry (239.255.255.250:37020)
+            val sadp = "<?xml version=\"1.0\" encoding=\"utf-8\"?><Probe><Uuid>11111111-2222-3333-4444-555555555555</Uuid><Types>inquiry</Types></Probe>".toByteArray()
+            probeSock.send(DatagramPacket(sadp, sadp.size, InetAddress.getByName("239.255.255.250"), 37020))
+
+            // 4. XMeye / ICSee / Sofia UDP discovery (34569)
+            val xmeye = byteArrayOf(0xff.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfa.toByte(), 0x05, 0x00, 0x00, 0x00, 0x00)
+            val bcastAddr = InetAddress.getByName("$subnetPrefix.255")
+            probeSock.send(DatagramPacket(xmeye, xmeye.size, bcastAddr, 34569))
+            probeSock.send(DatagramPacket(xmeye, xmeye.size, InetAddress.getByName("255.255.255.255"), 34569))
+
+            // 5. Dahua / Imou discovery (37810)
+            val dahua = "{\"method\":\"DHDiscover.search\",\"params\":{\"mac\":\"\",\"uni\":1}}".toByteArray()
+            probeSock.send(DatagramPacket(dahua, dahua.size, InetAddress.getByName("239.255.255.250"), 37810))
+            probeSock.send(DatagramPacket(dahua, dahua.size, bcastAddr, 37810))
+
+            // 6. Tuya / SmartLife broadcast listener on 6666 (plain JSON heartbeats)
+            val tuyaSock = try {
+                DatagramSocket(6666).apply {
+                    soTimeout = 300
+                    reuseAddress = true
+                }
+            } catch (_: Throwable) { null }
+            tuyaSock?.let { sockets.add(it) }
+
+            val buf = ByteArray(2048)
+            val deadline = System.currentTimeMillis() + 2200L
+            while (System.currentTimeMillis() < deadline) {
+                try {
+                    val pkt = DatagramPacket(buf, buf.size)
+                    probeSock.receive(pkt)
+                    val ip = pkt.address.hostAddress ?: continue
+                    val body = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
+                    val low = body.lowercase()
+                    when {
+                        low.contains("onvif") || low.contains("networkvideotransmitter") || low.contains("xaddrs") -> {
+                            addTag(ip, "ONVIF")
+                            Regex("https?://[^\\s<\"]+").find(body)?.value?.let { addBanner(ip, "ONVIF: $it") }
+                        }
+                        low.contains("sadp") || low.contains("hikvision") || low.contains("devicedescription") -> {
+                            addTag(ip, "Hikvision SADP")
+                        }
+                        low.contains("dhdiscover") || low.contains("dahua") -> {
+                            addTag(ip, "Dahua")
+                        }
+                        pkt.port == 34569 || low.contains("netsurveillance") || low.contains("xmeye") -> {
+                            addTag(ip, "XMeye/ICSee")
+                        }
+                        else -> {
+                            addTag(ip, "SSDP/UPnP")
+                            Regex("SERVER:\\s*([^\\r\\n]+)", RegexOption.IGNORE_CASE).find(body)?.groupValues?.getOrNull(1)?.let {
+                                addBanner(ip, it.trim().take(60))
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {}
+
+                if (tuyaSock != null) {
+                    try {
+                        val tp = DatagramPacket(buf, buf.size)
+                        tuyaSock.receive(tp)
+                        val ip = tp.address.hostAddress ?: continue
+                        addTag(ip, "Tuya IoT")
+                    } catch (_: Throwable) {}
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            sockets.forEach { try { it.close() } catch (_: Throwable) {} }
         }
     }
 
