@@ -23,15 +23,16 @@ enum LogLevel { info, success, warn, error }
 
 /// Single source of truth for the VPN tunnel.
 ///
-/// Forces an initial packet through the tunnel so AmneziaWG/WireGuard fires a
-/// handshake immediately, waits for handshake/RX confirmation, falls back to
-/// alternate UDP ports and AmneziaWG junk-packet DPI bypass if needed, and
-/// verifies `warp=on` via `https://1.1.1.1/cdn-cgi/trace`.
+/// Supports Cloudflare WARP (auto-registered Curve25519 keys, multi-port
+/// failover, DPI bypass fallback) and custom WireGuard `.conf` profiles,
+/// per-app split tunneling, Quick Settings Tile control, and seamless
+/// network-switch recovery.
 class VpnController extends ChangeNotifier {
   VpnController._();
   static final VpnController instance = VpnController._();
 
   static const _channel = MethodChannel('billion.group.wireguard_flutter/wgcontrol');
+  static const _native = MethodChannel('com.warpshield.vpn/native');
   final _wg = WireGuardFlutter.instance;
 
   VpnState state = VpnState.disconnected;
@@ -40,12 +41,11 @@ class VpnController extends ChangeNotifier {
   String? lastError;
   bool userManuallyDisconnected = false;
 
-  // live stats
   DateTime? connectedAt;
   int lastHandshakeMs = 0;
   double downMbps = 0, upMbps = 0;
   int totalRx = 0, totalTx = 0;
-  int pingMs = 0; // 0 = unknown, -1 = failed
+  int pingMs = 0;
   bool pinging = false;
   final List<double> downHistory = List.filled(40, 0, growable: true);
   final List<double> upHistory = List.filled(40, 0, growable: true);
@@ -56,6 +56,7 @@ class VpnController extends ChangeNotifier {
   StreamSubscription<VpnStage>? _stageSub;
   int _prevRx = 0, _prevTx = 0;
   DateTime? _prevSample;
+  DateTime? _lastRecoveryAt;
   bool _connectCancelled = false;
 
   bool get isConnected => state == VpnState.connected;
@@ -74,21 +75,27 @@ class VpnController extends ChangeNotifier {
   void _set(VpnState s) {
     state = s;
     notifyListeners();
+    _syncTile();
+  }
+
+  void _syncTile() {
+    try {
+      _native.invokeMethod('refreshTile');
+    } catch (_) {}
   }
 
   Future<void> init() async {
     if (initialized) return;
     try {
+      _native.setMethodCallHandler((call) async {
+        if (call.method == 'onTileToggle') {
+          await toggle();
+        }
+      });
+
       await _wg.initialize(interfaceName: 'WARP_Tunnel');
-      final saved = await WarpStorage.loadKeys();
-      if (saved != null) {
-        config = WarpConfig.fromMap(saved);
-        final last = await WarpStorage.getLastGoodEndpoint();
-        if (last != null) config = config!.withEndpoint(last);
-        log('WARP identity loaded from encrypted keystore');
-      } else {
-        log('No WARP identity yet – one will be created on first connect');
-      }
+      await reloadProfile();
+
       _stageSub = _wg.vpnStageSnapshot.listen(_onNativeStage, onError: (_) {});
       await _wg.refreshStage();
       final stage = await _wg.stage();
@@ -100,12 +107,44 @@ class VpnController extends ChangeNotifier {
       initialized = true;
       notifyListeners();
       measurePing();
+
+      final pendingTile = await _native.invokeMethod<bool>('consumePendingTileToggle') ?? false;
+      if (pendingTile) {
+        await toggle();
+      }
     } catch (e) {
       lastError = 'Init failed: $e';
       log(lastError!, LogLevel.error);
       initialized = true;
       notifyListeners();
     }
+  }
+
+  Future<void> reloadProfile() async {
+    if (await WarpStorage.isUsingCustomProfile()) {
+      final raw = await WarpStorage.getCustomProfile();
+      if (raw != null) {
+        try {
+          config = WarpConfig.parseWgQuick(raw);
+          log('Custom WireGuard profile loaded (${config!.endpoint})');
+          notifyListeners();
+          return;
+        } catch (e) {
+          log('Invalid custom profile, falling back to WARP: $e', LogLevel.warn);
+        }
+      }
+    }
+    final saved = await WarpStorage.loadKeys();
+    if (saved != null) {
+      config = WarpConfig.fromMap(saved);
+      final last = await WarpStorage.getLastGoodEndpoint();
+      if (last != null) config = config!.withEndpoint(last);
+      log('WARP identity loaded from encrypted keystore');
+    } else {
+      config = null;
+      log('No WARP identity yet – one will be created on first connect');
+    }
+    notifyListeners();
   }
 
   void _onNativeStage(VpnStage stage) {
@@ -117,7 +156,12 @@ class VpnController extends ChangeNotifier {
   }
 
   Future<bool> _ensureIdentity() async {
-    if (config != null && config!.isValid && await WarpStorage.isRegistered()) return true;
+    if (await WarpStorage.isUsingCustomProfile() && config != null && config!.isCustom && config!.isValid) {
+      return true;
+    }
+    if (config != null && !config!.isCustom && config!.isValid && await WarpStorage.isRegistered()) {
+      return true;
+    }
     _set(VpnState.registering);
     log('Generating Curve25519 key pair & registering with Cloudflare WARP…');
     final reg = await WarpApi.registerDevice();
@@ -175,29 +219,44 @@ class VpnController extends ChangeNotifier {
 
     _set(VpnState.connecting);
     final dnsMode = await WarpStorage.getDnsMode();
-    final endpoints = <String>[
-      config!.endpoint,
-      ...WarpConfig.failoverEndpoints.where((e) => e != config!.endpoint),
-    ];
+    final excludedApps = await WarpStorage.getExcludedApps();
+    if (excludedApps.isNotEmpty) {
+      log('Split tunneling active: bypassing ${excludedApps.length} app(s)');
+    }
 
-    // Pass 1: Standard WireGuard across all WARP anycast endpoints/ports.
-    // Pass 2: AmneziaWG junk-packet DPI bypass on top ports if Pass 1 was blocked.
+    final isCustom = config!.isCustom;
     final attempts = <(String ep, bool dpiBypass)>[
-      for (final ep in endpoints) (ep, false),
-      for (final ep in endpoints.take(4)) (ep, true),
+      if (isCustom)
+        (config!.endpoint, false)
+      else ...[
+        for (final ep in <String>[
+          config!.endpoint,
+          ...WarpConfig.failoverEndpoints.where((e) => e != config!.endpoint),
+        ])
+          (ep, false),
+        for (final ep in <String>[
+          config!.endpoint,
+          ...WarpConfig.failoverEndpoints.where((e) => e != config!.endpoint),
+        ].take(4))
+          (ep, true),
+      ]
     ];
 
     for (final attempt in attempts) {
       if (_connectCancelled) break;
       final ep = attempt.$1;
       final dpi = attempt.$2;
-      final cfg = config!.withEndpoint(ep);
+      final cfg = isCustom ? config! : config!.withEndpoint(ep);
       log(dpi ? 'Trying $ep (DPI junk-packet mode)…' : 'Trying $ep …');
 
       try {
         await _wg.startVpn(
           serverAddress: ep,
-          wgQuickConfig: cfg.generateWgQuickConfig(dnsMode: dnsMode, dpiBypass: dpi),
+          wgQuickConfig: cfg.generateWgQuickConfig(
+            dnsMode: dnsMode,
+            dpiBypass: dpi,
+            excludedApps: excludedApps,
+          ),
           providerBundleIdentifier: 'com.warpshield.vpn.WireGuardExtension',
         );
       } catch (e) {
@@ -209,19 +268,18 @@ class VpnController extends ChangeNotifier {
         continue;
       }
 
-      // Send an outbound TCP SYN inside the tunnel to force immediate WireGuard handshake
       unawaited(_nudgeTunnelTraffic());
 
       final hs = await _waitForHandshake(const Duration(seconds: 6));
       if (hs > 0) {
         config = cfg;
-        await WarpStorage.setLastGoodEndpoint(ep);
+        if (!isCustom) await WarpStorage.setLastGoodEndpoint(ep);
         lastHandshakeMs = hs;
         connectedAt = DateTime.now();
-        log('Handshake confirmed with Cloudflare via $ep', LogLevel.success);
+        log('Handshake confirmed via $ep', LogLevel.success);
         _set(VpnState.connected);
         _startStats();
-        unawaited(_verifyWarpTrace());
+        if (!isCustom) unawaited(_verifyWarpTrace());
         measurePing();
         return;
       }
@@ -247,8 +305,21 @@ class VpnController extends ChangeNotifier {
     _resetErrorLater();
   }
 
-  /// Sends a lightweight packet through the tunnel so WireGuard initiates
-  /// a handshake immediately rather than waiting for background traffic.
+  /// Checks tunnel health after a Wi-Fi <-> Cellular transition and re-handshakes
+  /// if packets stop flowing.
+  Future<void> recoverOnNetworkSwitch() async {
+    await measurePing();
+    if (!isConnected || isBusy) return;
+    final now = DateTime.now();
+    if (_lastRecoveryAt != null && now.difference(_lastRecoveryAt!).inSeconds < 15) return;
+
+    if (pingMs < 0) {
+      _lastRecoveryAt = now;
+      log('Network interface changed and edge probe failed — recovering tunnel…', LogLevel.warn);
+      await reconnect();
+    }
+  }
+
   Future<void> _nudgeTunnelTraffic() async {
     await Future.delayed(const Duration(milliseconds: 350));
     try {
@@ -330,8 +401,10 @@ class VpnController extends ChangeNotifier {
   Future<void> resetIdentity() async {
     if (isConnected) await disconnect();
     await WarpStorage.clearKeys();
+    await WarpStorage.setCustomProfile(null);
     config = null;
     log('WARP identity wiped – a new one is created on next connect', LogLevel.warn);
+    notifyListeners();
   }
 
   void _resetErrorLater() {
@@ -339,8 +412,6 @@ class VpnController extends ChangeNotifier {
       if (state == VpnState.error) _set(VpnState.disconnected);
     });
   }
-
-  // ------------------------------------------------------------------- stats
 
   void _startStats() {
     _stopStats(resetState: false);
@@ -395,7 +466,6 @@ class VpnController extends ChangeNotifier {
     }
   }
 
-  /// TCP connect time to the Cloudflare edge (real round-trip measurement).
   Future<void> measurePing() async {
     if (pinging) return;
     pinging = true;

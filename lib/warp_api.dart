@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 
-/// Result of a WARP registration attempt.
 class WarpRegistration {
   final Map<String, String>? keys;
   final String? error;
@@ -14,7 +13,14 @@ class WarpRegistration {
   bool get isOk => keys != null;
 }
 
-/// Cloudflare WARP consumer registration.
+class WarpLicenseResult {
+  final bool ok;
+  final String accountType;
+  final String message;
+  const WarpLicenseResult({required this.ok, required this.accountType, required this.message});
+}
+
+/// Cloudflare WARP consumer registration & WARP+ license binding.
 ///
 /// Generates a real Curve25519 key pair natively via AmneziaWG and registers
 /// only the *public* key with Cloudflare.
@@ -71,7 +77,6 @@ class WarpApi {
           final peer = (cfg['peers'] as List).first as Map<String, dynamic>;
           final addrs = cfg['interface']['addresses'] as Map<String, dynamic>;
 
-          // Prefer numeric v4 endpoint with port 2408 (v4 often arrives as "ip:0")
           final epMap = (peer['endpoint'] as Map<String, dynamic>?) ?? const {};
           final rawV4 = (epMap['v4'] ?? '').toString().split(':').first;
           final rawHost = (epMap['host'] ?? '').toString();
@@ -98,5 +103,45 @@ class WarpApi {
       await Future.delayed(Duration(milliseconds: delayMs));
     }
     return WarpRegistration.fail(lastError);
+  }
+
+  /// Binds a Cloudflare WARP+ license key to the registered device identity.
+  static Future<WarpLicenseResult> applyWarpPlusLicense({
+    required String deviceId,
+    required String token,
+    required String licenseKey,
+  }) async {
+    final cleanKey = licenseKey.trim();
+    if (cleanKey.isEmpty) {
+      return const WarpLicenseResult(ok: false, accountType: 'WARP Free', message: 'License key cannot be empty');
+    }
+    try {
+      final res = await http
+          .put(
+            Uri.parse('$_regUrl/$deviceId/account'),
+            headers: {
+              'Content-Type': 'application/json; charset=UTF-8',
+              'Authorization': 'Bearer $token',
+              'User-Agent': 'okhttp/3.12.1',
+              'CF-Client-Version': 'a-6.30-3596',
+            },
+            body: jsonEncode({'license': cleanKey}),
+          )
+          .timeout(const Duration(seconds: 12));
+
+      if (res.statusCode == 200) {
+        final decoded = jsonDecode(res.body) as Map<String, dynamic>;
+        final acct = (decoded['account_type'] ?? decoded['result']?['account_type'] ?? 'WARP+').toString();
+        final label = acct.toLowerCase().contains('unlimited') ? 'WARP+ Unlimited' : 'WARP+';
+        return WarpLicenseResult(ok: true, accountType: label, message: 'Activated $label on this device');
+      }
+      return WarpLicenseResult(
+        ok: false,
+        accountType: 'WARP Free',
+        message: 'Cloudflare rejected key (HTTP ${res.statusCode})',
+      );
+    } catch (e) {
+      return WarpLicenseResult(ok: false, accountType: 'WARP Free', message: 'Activation failed: $e');
+    }
   }
 }

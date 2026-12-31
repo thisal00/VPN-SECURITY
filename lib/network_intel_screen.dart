@@ -23,6 +23,8 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
   bool _hasError = false;
 
   String _ip = '';
+  String _ipv4Only = '';
+  String _ip64 = '';
   String _isp = '';
   String _asn = '';
   String _city = '';
@@ -31,6 +33,7 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
   String _cfColo = '';
   String _warpTrace = '';
   String _tlsProto = '';
+  String _dnsCheckIp = '';
   int? _edgeLatencyMs;
 
   @override
@@ -52,12 +55,16 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
     setState(() {
       _isLoading = true;
       _hasError = false;
+      _ipv4Only = '';
+      _ip64 = '';
+      _dnsCheckIp = '';
     });
 
     try {
       await Future.wait([
         _fetchCloudflareTrace(),
         _fetchGeoIp(),
+        _fetchDualStackLeakCheck(),
         _measureEdgeTlsLatency(),
       ]);
       if (!mounted) return;
@@ -73,8 +80,6 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
     }
   }
 
-  /// Queries Cloudflare's own HTTPS trace endpoint to prove whether traffic
-  /// actually traverses WARP (`warp=on` / `warp=plus`).
   Future<void> _fetchCloudflareTrace() async {
     try {
       final res = await http
@@ -95,7 +100,29 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
     } catch (_) {}
   }
 
-  /// Uses HTTPS IP geolocation (Android 9+ blocks cleartext HTTP).
+  Future<void> _fetchDualStackLeakCheck() async {
+    try {
+      final r4 = await http.get(Uri.parse('https://api.ipify.org?format=json')).timeout(const Duration(seconds: 5));
+      if (r4.statusCode == 200) {
+        final d = jsonDecode(r4.body) as Map<String, dynamic>;
+        _ipv4Only = (d['ip'] ?? '').toString();
+      }
+    } catch (_) {}
+
+    try {
+      final r64 = await http.get(Uri.parse('https://api64.ipify.org?format=json')).timeout(const Duration(seconds: 5));
+      if (r64.statusCode == 200) {
+        final d = jsonDecode(r64.body) as Map<String, dynamic>;
+        _ip64 = (d['ip'] ?? '').toString();
+      }
+    } catch (_) {}
+
+    try {
+      final resolved = await InternetAddress.lookup('one.one.one.one').timeout(const Duration(seconds: 3));
+      if (resolved.isNotEmpty) _dnsCheckIp = resolved.first.address;
+    } catch (_) {}
+  }
+
   Future<void> _fetchGeoIp() async {
     try {
       final res = await http.get(Uri.parse('https://ipwho.is/')).timeout(const Duration(seconds: 7));
@@ -115,7 +142,6 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
       }
     } catch (_) {}
 
-    // Fallback HTTPS provider
     try {
       final res = await http.get(Uri.parse('https://ipapi.co/json/')).timeout(const Duration(seconds: 7));
       if (res.statusCode == 200) {
@@ -157,8 +183,8 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 CyberScreenHeader(
-                  title: 'IP & Network Intel',
-                  subtitle: 'Verified HTTPS egress & Cloudflare trace',
+                  title: 'IP & Leak Intel',
+                  subtitle: 'HTTPS egress, IPv6 leak & Cloudflare trace',
                   icon: CupertinoIcons.globe,
                   actions: [
                     IconButton(
@@ -190,9 +216,9 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
         children: [
           SizedBox(width: 56, height: 56, child: CircularProgressIndicator(strokeWidth: 3, color: CyberColors.cyan)),
           SizedBox(height: 20),
-          Text('Tracing Public Egress…', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white)),
+          Text('Tracing Public Egress & Leaks…', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: Colors.white)),
           SizedBox(height: 6),
-          Text('Querying 1.1.1.1 trace & HTTPS GeoIP', style: TextStyle(fontSize: 12, color: CyberColors.textSecondary)),
+          Text('Testing IPv4, IPv6, DNS & 1.1.1.1 Trace', style: TextStyle(fontSize: 12, color: CyberColors.textSecondary)),
         ],
       ),
     ).animate().fadeIn();
@@ -229,6 +255,9 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
         ? 'WARP TUNNEL VERIFIED'
         : (widget.isVpnConnected ? 'VPN CONNECTED' : 'DIRECT ISP EGRESS');
 
+    final hasIpv6 = _ip64.contains(':');
+    final ipv6Leak = widget.isVpnConnected && hasIpv6 && !warpVerified;
+
     return Column(
       children: [
         CyberCard(
@@ -259,7 +288,7 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
                 textAlign: TextAlign.center,
               ),
               const SizedBox(height: 6),
-              const Text('Tap card to copy IP', style: TextStyle(color: CyberColors.textMuted, fontSize: 10)),
+              const Text('Tap card to copy IP safely', style: TextStyle(color: CyberColors.textMuted, fontSize: 10)),
             ],
           ),
         ).animate().fadeIn(duration: 350.ms),
@@ -281,6 +310,20 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
               CupertinoIcons.speedometer,
               color: _edgeLatencyMs != null && _edgeLatencyMs! < 120 ? CyberColors.green : CyberColors.amber,
             ),
+            _detail(
+              'IPV6 LEAK TEST',
+              ipv6Leak
+                  ? 'LEAK: $_ip64'
+                  : (hasIpv6 ? 'IPv6: $_ip64' : 'No IPv6 Leak'),
+              CupertinoIcons.lock_shield_fill,
+              color: ipv6Leak ? CyberColors.red : CyberColors.green,
+            ),
+            _detail(
+              'DNS RESOLVER',
+              _dnsCheckIp.isNotEmpty ? 'OK ($_dnsCheckIp)' : (_ipv4Only.isNotEmpty ? _ipv4Only : 'Checked'),
+              CupertinoIcons.doc_text_search,
+              color: _dnsCheckIp.isNotEmpty ? CyberColors.green : CyberColors.amber,
+            ),
           ],
         ),
         const SizedBox(height: 14),
@@ -298,14 +341,16 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      warpVerified ? 'Cloudflare Trace: warp=$_warpTrace' : 'Timezone: ${_timezone.isNotEmpty ? _timezone : 'Unknown'}',
-                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13),
+                      warpVerified
+                          ? 'Cloudflare Trace: warp=$_warpTrace'
+                          : 'IPv4 Egress: ${_ipv4Only.isNotEmpty ? _ipv4Only : _ip} • TZ: ${_timezone.isNotEmpty ? _timezone : 'Unknown'}',
+                      style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 12),
                     ),
                     const SizedBox(height: 2),
                     Text(
                       warpVerified
                           ? 'Cloudflare edge $_cfColo confirmed your traffic exits through the encrypted WARP tunnel.'
-                          : 'Connect WARP VPN on the first tab to mask your ISP IP and DNS queries.',
+                          : 'Connect VPN on the first tab to mask your ISP IP and DNS queries.',
                       style: const TextStyle(color: CyberColors.textSecondary, fontSize: 11, height: 1.4),
                     ),
                   ],
@@ -340,7 +385,7 @@ class _NetworkIntelScreenState extends State<NetworkIntelScreen> {
           const Spacer(),
           Text(
             value,
-            style: TextStyle(color: color ?? Colors.white, fontSize: 13, fontWeight: FontWeight.w700),
+            style: TextStyle(color: color ?? Colors.white, fontSize: 12, fontWeight: FontWeight.w700),
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
           ),

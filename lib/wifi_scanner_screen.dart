@@ -7,6 +7,7 @@ import 'package:wifi_scan/wifi_scan.dart';
 
 import 'ui/cyber_theme.dart';
 import 'vpn_controller.dart';
+import 'warp_storage.dart';
 import 'wifi_security_service.dart';
 
 class WifiScannerScreen extends StatefulWidget {
@@ -220,6 +221,43 @@ class _WifiScannerScreenState extends State<WifiScannerScreen> {
                     if (r.rssi != null) _radioChip(CupertinoIcons.wifi, '${r.rssi} dBm'),
                     if (r.linkSpeedMbps != null) _radioChip(CupertinoIcons.bolt_fill, '${r.linkSpeedMbps} Mbps'),
                     if (r.wifiStandard != null) _radioChip(CupertinoIcons.sparkles, r.wifiStandard!),
+                    if (r.isWifi && r.bssid != 'Unavailable' && r.ssid != 'Connected Wi-Fi')
+                      GestureDetector(
+                        onTap: () async {
+                          if (r.isBssidPinned) {
+                            await WarpStorage.unpinBssid(r.ssid);
+                          } else {
+                            await WarpStorage.pinBssid(r.ssid, r.bssid);
+                          }
+                          await _runScan();
+                        },
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: (r.isBssidPinned ? CyberColors.green : CyberColors.cyan).withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border.all(
+                              color: (r.isBssidPinned ? CyberColors.green : CyberColors.cyan).withValues(alpha: 0.35),
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(r.isBssidPinned ? CupertinoIcons.pin_fill : CupertinoIcons.pin,
+                                  size: 12, color: r.isBssidPinned ? CyberColors.green : CyberColors.cyan),
+                              const SizedBox(width: 5),
+                              Text(
+                                r.isBssidPinned ? 'BSSID Pinned' : 'Pin Router BSSID',
+                                style: TextStyle(
+                                  color: r.isBssidPinned ? CyberColors.green : CyberColors.cyan,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),

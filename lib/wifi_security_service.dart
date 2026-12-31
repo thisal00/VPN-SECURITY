@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:network_info_plus/network_info_plus.dart';
 import 'package:wifi_scan/wifi_scan.dart';
 
+import 'warp_storage.dart';
+
 enum ThreatLevel { secure, moderate, dangerous, unknown }
 
 enum WifiSecurityKind { wpa3, wpa2, wpa, wep, eap, owe, open }
@@ -25,6 +27,8 @@ class WifiScanResult {
   final bool isSslStripped;
   final bool isRogueAp;
   final bool isOpenNetwork;
+  final bool isBssidPinned;
+  final String? pinnedBssid;
   final int securityScore;
   final ThreatLevel threatLevel;
   final List<String> issues;
@@ -44,6 +48,8 @@ class WifiScanResult {
     required this.isSslStripped,
     required this.isRogueAp,
     required this.isOpenNetwork,
+    this.isBssidPinned = false,
+    this.pinnedBssid,
     required this.securityScore,
     required this.threatLevel,
     required this.issues,
@@ -253,8 +259,15 @@ class WifiSecurityService {
       issues.add('DNS lookup failed or timed out on this gateway.');
     }
 
-    // 3. Duplicate-SSID / Rogue AP check
-    if (bssid == '00:00:00:00:00:00' || bssid.toLowerCase().startsWith('ff:ff')) {
+    // 3. Duplicate-SSID / Pinned BSSID Evil Twin check
+    final pinnedMap = await WarpStorage.getPinnedBssids();
+    final pinned = pinnedMap[ssid];
+    final isPinned = pinned != null && pinned.isNotEmpty;
+    if (isPinned && bssid != 'Unavailable' && bssid.toLowerCase() != pinned.toLowerCase()) {
+      isRogueAp = true;
+      score -= 40;
+      issues.add('EVIL TWIN ALERT: "$ssid" is pinned to BSSID $pinned, but connected to $bssid.');
+    } else if (bssid == '00:00:00:00:00:00' || bssid.toLowerCase().startsWith('ff:ff')) {
       isRogueAp = true;
       score -= 25;
       issues.add('Suspicious/zeroed gateway BSSID detected.');
@@ -312,6 +325,8 @@ class WifiSecurityService {
       isSslStripped: isSslStripped,
       isRogueAp: isRogueAp,
       isOpenNetwork: isOpen,
+      isBssidPinned: isPinned,
+      pinnedBssid: pinned,
       securityScore: score,
       threatLevel: level,
       issues: issues,

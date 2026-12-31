@@ -9,6 +9,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:wifi_scan/wifi_scan.dart';
 
 import 'ui/cyber_theme.dart';
+import 'warp_storage.dart';
 import 'wifi_security_service.dart';
 
 class LanDeviceInfo {
@@ -59,6 +60,8 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
   List<WiFiAccessPoint> _suspiciousWifi = [];
   List<LanDeviceInfo> _cameraLanDevices = [];
   List<LanDeviceInfo> _otherLanDevices = [];
+  List<LanDeviceInfo> _trustedLanDevices = [];
+  Map<String, String> _trustedMap = {};
 
   // Mode 1: Hardware EMF Magnetometer
   StreamSubscription<dynamic>? _sensorSub;
@@ -155,6 +158,7 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
       _suspiciousWifi = [];
       _cameraLanDevices = [];
       _otherLanDevices = [];
+      _trustedLanDevices = [];
       _scanStage = 'Scanning Wi-Fi APs & camera MAC signatures…';
     });
 
@@ -177,16 +181,19 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
       _scanStage = 'Scanning room Wi-Fi LAN (ONVIF, SSDP, Hikvision, Dahua, XMeye, Tuya, RTSP)…';
     });
 
-    final lanResult = await _runNativeLanScan();
+    final trustedMap = await WarpStorage.getTrustedLanDevices();
+    final lanResult = await _runNativeLanScan(trustedMap);
     if (!mounted) return;
 
     setState(() {
       _isScanning = false;
       _hasScanned = true;
+      _trustedMap = trustedMap;
       _wifiConnected = lanResult.$1;
       _scannedSubnet = lanResult.$2;
       _cameraLanDevices = lanResult.$3;
       _otherLanDevices = lanResult.$4;
+      _trustedLanDevices = lanResult.$5;
     });
   }
 
@@ -201,16 +208,20 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
     return false;
   }
 
-  Future<(bool, String?, List<LanDeviceInfo>, List<LanDeviceInfo>)> _runNativeLanScan() async {
+  Future<(bool, String?, List<LanDeviceInfo>, List<LanDeviceInfo>, List<LanDeviceInfo>)> _runNativeLanScan(
+      Map<String, String> trustedMap) async {
     try {
       final raw = await _native.invokeMapMethod<String, dynamic>('scanLanDevices');
-      if (raw == null) return (false, null, <LanDeviceInfo>[], <LanDeviceInfo>[]);
+      if (raw == null) {
+        return (false, null, <LanDeviceInfo>[], <LanDeviceInfo>[], <LanDeviceInfo>[]);
+      }
       final connected = raw['connected'] == true;
       final subnet = raw['subnet'] as String?;
       final list = (raw['devices'] as List?) ?? const [];
 
       final cams = <LanDeviceInfo>[];
       final others = <LanDeviceInfo>[];
+      final trusted = <LanDeviceInfo>[];
 
       for (final item in list) {
         if (item is! Map) continue;
@@ -221,6 +232,9 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
         final banners = ((item['banners'] as List?) ?? const []).map((e) => e.toString()).toList();
         final tags = ((item['tags'] as List?) ?? const []).map((e) => e.toString()).toList();
 
+        final trustKey = (mac != null && mac.isNotEmpty) ? mac : ip;
+        final isTrusted = trustedMap.containsKey(trustKey) || trustedMap.containsKey(ip);
+
         final oui = (mac != null && mac.length >= 8) ? mac.substring(0, 8) : '';
         final vendor = _cameraMacOui[oui];
 
@@ -230,8 +244,9 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
         final joinedText = '${banners.join(' ')} ${hostname ?? ''} ${tags.join(' ')}'.toLowerCase();
         final hasCamBanner = _cameraBannerKeywords.any((k) => joinedText.contains(k));
 
-        final isCam = hasCamPort || hasCamTag || hasCamBanner || vendor != null;
+        final isCam = !isTrusted && (hasCamPort || hasCamTag || hasCamBanner || vendor != null);
         final reasons = <String>[];
+        if (isTrusted) reasons.add('Trusted: ${trustedMap[trustKey] ?? trustedMap[ip] ?? 'Saved'}');
         if (hasCamTag) reasons.add(tags.join(', '));
         if (hasCamPort) {
           final hitPorts = ports.where(_dedicatedCameraPorts.contains).join(', ');
@@ -251,16 +266,18 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
           isSuspectedCamera: isCam,
           reason: reasons.isNotEmpty ? reasons.join(' • ') : 'Active Wi-Fi LAN host',
         );
-        if (isCam) {
+        if (isTrusted) {
+          trusted.add(info);
+        } else if (isCam) {
           cams.add(info);
         } else {
           others.add(info);
         }
       }
 
-      return (connected, subnet, cams, others);
+      return (connected, subnet, cams, others, trusted);
     } catch (_) {
-      return (false, null, <LanDeviceInfo>[], <LanDeviceInfo>[]);
+      return (false, null, <LanDeviceInfo>[], <LanDeviceInfo>[], <LanDeviceInfo>[]);
     }
   }
 
@@ -645,12 +662,20 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
           ..._suspiciousWifi.map((ap) => _buildWifiApCard(ap, highlight: true)),
         ],
 
-        // 3. All Other Active LAN Hosts (so user sees every device on their room Wi-Fi!)
+        // 3. All Other Active LAN Hosts
         if (_otherLanDevices.isNotEmpty) ...[
           const SizedBox(height: 18),
-          CyberSectionHeader(title: 'All Active Wi-Fi LAN Devices (${_otherLanDevices.length})'),
+          CyberSectionHeader(title: 'Unknown Wi-Fi LAN Devices (${_otherLanDevices.length})'),
           const SizedBox(height: 8),
           ..._otherLanDevices.map((d) => _buildLanDeviceCard(d, isCamera: false)),
+        ],
+
+        // 4. Whitelisted Trusted Room Devices
+        if (_trustedLanDevices.isNotEmpty) ...[
+          const SizedBox(height: 18),
+          CyberSectionHeader(title: 'Trusted Room Devices (${_trustedLanDevices.length})'),
+          const SizedBox(height: 8),
+          ..._trustedLanDevices.map((d) => _buildLanDeviceCard(d, isCamera: false, isTrusted: true)),
         ],
 
         // 4. All Nearby Wi-Fi APs (with Track option)
@@ -688,14 +713,46 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
     ).animate().fadeIn();
   }
 
-  Widget _buildLanDeviceCard(LanDeviceInfo d, {required bool isCamera}) {
-    final col = isCamera ? CyberColors.red : CyberColors.cyan;
+  Future<void> _toggleTrust(LanDeviceInfo d, bool currentlyTrusted) async {
+    final key = (d.mac != null && d.mac!.isNotEmpty) ? d.mac! : d.ip;
+    if (currentlyTrusted) {
+      await WarpStorage.removeTrustedLanDevice(key);
+      await WarpStorage.removeTrustedLanDevice(d.ip);
+      _trustedMap.remove(key);
+      _trustedMap.remove(d.ip);
+    } else {
+      final label = d.hostname?.isNotEmpty == true ? d.hostname! : (d.vendor ?? 'Room Device');
+      await WarpStorage.setTrustedLanDevice(key, label);
+      _trustedMap[key] = label;
+    }
+    if (!mounted) return;
+    setState(() {
+      final all = [..._cameraLanDevices, ..._otherLanDevices, ..._trustedLanDevices];
+      _cameraLanDevices = [];
+      _otherLanDevices = [];
+      _trustedLanDevices = [];
+      for (final item in all) {
+        final k = (item.mac != null && item.mac!.isNotEmpty) ? item.mac! : item.ip;
+        final trusted = _trustedMap.containsKey(k) || _trustedMap.containsKey(item.ip);
+        if (trusted) {
+          _trustedLanDevices.add(item);
+        } else if (item.isSuspectedCamera) {
+          _cameraLanDevices.add(item);
+        } else {
+          _otherLanDevices.add(item);
+        }
+      }
+    });
+  }
+
+  Widget _buildLanDeviceCard(LanDeviceInfo d, {required bool isCamera, bool isTrusted = false}) {
+    final col = isTrusted ? CyberColors.green : (isCamera ? CyberColors.red : CyberColors.cyan);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: CyberCard(
         padding: const EdgeInsets.all(14),
         radius: 16,
-        borderColor: isCamera ? CyberColors.red.withValues(alpha: 0.45) : null,
+        borderColor: isCamera ? CyberColors.red.withValues(alpha: 0.45) : (isTrusted ? CyberColors.green.withValues(alpha: 0.3) : null),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -704,7 +761,11 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
                 Container(
                   padding: const EdgeInsets.all(8),
                   decoration: BoxDecoration(color: col.withValues(alpha: 0.14), shape: BoxShape.circle),
-                  child: Icon(isCamera ? CupertinoIcons.videocam_fill : CupertinoIcons.device_laptop, color: col, size: 18),
+                  child: Icon(
+                    isTrusted ? CupertinoIcons.checkmark_seal_fill : (isCamera ? CupertinoIcons.videocam_fill : CupertinoIcons.device_laptop),
+                    color: col,
+                    size: 18,
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
@@ -724,7 +785,13 @@ class _SpyCameraDetectorState extends State<SpyCameraDetector> {
                     ],
                   ),
                 ),
-                CyberBadge(label: isCamera ? 'CAMERA' : 'HOST', color: col),
+                GestureDetector(
+                  onTap: () => _toggleTrust(d, isTrusted),
+                  child: CyberBadge(
+                    label: isTrusted ? 'TRUSTED' : (isCamera ? 'CAMERA • TRUST?' : 'TRUST'),
+                    color: col,
+                  ),
+                ),
               ],
             ),
             if (d.ports.isNotEmpty || d.banners.isNotEmpty || isCamera) ...[

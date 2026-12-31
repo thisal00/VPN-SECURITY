@@ -27,11 +27,11 @@
 
 **Secure+ Cyber Shield** combines a Cloudflare WARP WireGuard/AmneziaWG VPN tunnel with on-device RF, Wi-Fi, LAN, and egress diagnostics—built with Flutter, native Android Kotlin (`TelephonyManager`, `WifiManager`, `VpnService`), and hardware-backed key storage.
 
-- **Handshake-Verified VPN**: Generates Curve25519 keys on-device, registers only the public key with Cloudflare WARP, triggers immediate WireGuard handshakes (`latestHandshakeEpochMillis > 0`), verifies `warp=on` via Cloudflare Trace, and fails over across UDP ports (`2408`, `500`, `4500`, `1701`, `894`, `908`, `942`) plus AmneziaWG junk-packet DPI bypass (`Jc=3, Jmin=40, Jmax=70`).
+- **Handshake-Verified VPN & Custom WireGuard**: Generates Curve25519 keys on-device, registers with Cloudflare WARP (plus **WARP+ License Key** upgrades), imports **custom WireGuard `.conf` profiles**, supports **Per-App Split Tunneling** (`ExcludedApplications`), recovers automatically on Wi-Fi ↔ cellular switches, toggles via an **Android Quick Settings Tile**, triggers immediate WireGuard handshakes (`latestHandshakeEpochMillis > 0`), and fails over across UDP ports plus AmneziaWG junk-packet DPI bypass (`Jc=3, Jmin=40, Jmax=70`).
 - **Real Cell Tower Radar**: Queries Android `TelephonyManager` for serving and neighboring cells (`CID`, `TAC`, `PCI`, `ARFCN`, `RSRP`, `RSRQ`, `SINR`, `Timing Advance`), resolves tower coordinates via **BeaconDB** (including multi-tower trilateration) and **OpenCellDB**, draws Timing Advance / path-loss signal rings, and rotates a live hardware-sensor compass toward the tower.
-- **In-App Wi-Fi Audit & Connect**: Audits active Wi-Fi encryption (WPA3/WPA2/WEP/Open), DNS integrity, Evil Twin APs, and `1.1.1.1` TLS certificates—and lets you join nearby Wi-Fi networks directly from inside the app.
-- **Multi-Protocol Spy Cam Radar**: Binds directly to Android's Wi-Fi `Network` interface (works even while VPN is active) to scan `/24` LANs for **V380 (`8899`/`5050`)**, **ICSee/XMeye (`34567`/`34569`)**, **Hikvision (`8000`/SADP `37020`)**, **Dahua (`37777`/`37810`)**, **Tapo (`2020`/`8800`)**, **Tuya (`6666`/`6668`)**, **ONVIF (`3702`)**, **SSDP (`1900`)**, **RTSP (`554`/`8554`)**, and HTTP banners, alongside Wi-Fi SSID/OUI detection, a live **EMF magnetometer (`µT`)**, and RSSI proximity tracking.
-- **HTTPS Egress & WARP Verification**: Confirms `warp=on` directly with Cloudflare Trace (`https://1.1.1.1/cdn-cgi/trace`) alongside ISP, ASN, edge datacenter (`colo`), and TLS round-trip latency.
+- **In-App Wi-Fi Audit, BSSID Pinning & Connect**: Audits active Wi-Fi encryption (WPA3/WPA2/WEP/Open), DNS integrity, Evil Twin APs with **Trusted Router BSSID Pinning**, and `1.1.1.1` TLS certificates—and lets you join nearby Wi-Fi networks directly from inside the app.
+- **Multi-Protocol Spy Cam Radar & Trusted Whitelist**: Binds directly to Android's Wi-Fi `Network` interface (works even while VPN is active) to scan `/24` LANs for **V380 (`8899`/`5050`)**, **ICSee/XMeye (`34567`/`34569`)**, **Hikvision (`8000`/SADP `37020`)**, **Dahua (`37777`/`37810`)**, **Tapo (`2020`/`8800`)**, **Tuya (`6666`/`6668`)**, **ONVIF (`3702`)**, **SSDP (`1900`)**, **RTSP (`554`/`8554`)**, and HTTP banners, lets you whitelist **Trusted Room Devices** (`IP`/`MAC`), and includes Wi-Fi SSID/OUI detection, a live **EMF magnetometer (`µT`)**, and RSSI proximity tracking.
+- **HTTPS Egress, Dual-Stack IPv6 & DNS Leak Test**: Confirms `warp=on` directly with Cloudflare Trace (`https://1.1.1.1/cdn-cgi/trace`) alongside ISP, ASN, edge datacenter (`colo`), TLS latency, real **IPv4 + IPv6 egress checks**, and **DNS resolver probes**.
 
 ---
 
@@ -74,20 +74,23 @@ See [SECURITY.md](SECURITY.md) for the full security model.
 
 ```text
 lib/
-├── main.dart                     # App shell, VPN dashboard, endpoint selector
-├── vpn_controller.dart           # Handshake-verified tunnel lifecycle & RX/TX stats
-├── warp_api.dart                 # Native Curve25519 keygen & WARP registration
-├── warp_config.dart              # Sanitized wg-quick builder, DNS & failover
-├── warp_storage.dart             # Android Keystore storage & schema migration
+├── main.dart                     # App shell, VPN dashboard, network recovery
+├── vpn_controller.dart           # Handshake-verified tunnel lifecycle & QS Tile sync
+├── warp_api.dart                 # Native Curve25519 keygen, WARP & WARP+ registration
+├── warp_config.dart              # Sanitized wg-quick builder, .conf parser & split-tunneling
+├── warp_storage.dart             # Android Keystore storage, trusted devices & BSSID pins
 ├── security_utils.dart           # Sensitive clipboard auto-clear & FLAG_SECURE bridge
-├── wifi_security_service.dart    # Native Wi-Fi radio stats, TLS/DNS audit & connect
-├── wifi_scanner_screen.dart      # Wi-Fi Audit UI & in-app Connect modal sheet
+├── wifi_security_service.dart    # Native Wi-Fi radio stats, BSSID pinning, TLS/DNS audit
+├── wifi_scanner_screen.dart      # Wi-Fi Audit UI, BSSID pin toggle & Connect modal
 ├── cellular_tracker_screen.dart  # Real TelephonyManager map, telemetry & azimuth
-├── spy_camera_detector.dart      # Wi-Fi OUI/SSID + LAN RTSP camera port scanner
-├── network_intel_screen.dart     # HTTPS IP intelligence & Cloudflare trace check
+├── spy_camera_detector.dart      # Multi-protocol CCTV scanner, EMF & trusted whitelist
+├── network_intel_screen.dart     # HTTPS IP intelligence, IPv6 leak & DNS resolver probe
 ├── security_logs_screen.dart     # Live copyable WireGuard & registration logs
-├── settings_screen.dart          # Cross-app isolation, DNS filter & key reset
+├── settings_screen.dart          # Cross-app isolation, split tunneling, .conf & WARP+
 └── ui/cyber_theme.dart           # Shared glassmorphic Cyber UI design system
+android/app/src/main/kotlin/com/warpshield/vpn/
+├── MainActivity.kt               # FLAG_SECURE, TelephonyManager, Wi-Fi & app launcher queries
+└── WarpTileService.kt            # Android Quick Settings Tile service
 ```
 
 ---
@@ -110,7 +113,7 @@ flutter install --release
 ## Verification
 
 - `flutter analyze` — 0 issues across the entire workspace
-- `flutter test` — 13/13 unit & widget tests passing
+- `flutter test` — 15/15 unit & widget tests passing
 - `flutter build apk --release` — release APK compiled (`build/app/outputs/flutter-apk/app-release.apk`)
 
 ## License

@@ -76,7 +76,7 @@ class _MainSuperAppShellState extends State<MainSuperAppShell> {
           _vpn.connect(auto: true);
         }
       },
-      onNetworkChanged: _vpn.measurePing,
+      onNetworkChanged: _vpn.recoverOnNetworkSwitch,
     );
   }
 
@@ -272,8 +272,10 @@ class VpnDashboard extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('CLOUDFLARE EDGE ENDPOINT',
-                    style: TextStyle(color: CyberColors.textMuted, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 1.2)),
+                Text(
+                  vpn.config?.isCustom == true ? 'CUSTOM WIREGUARD SERVER' : 'CLOUDFLARE EDGE ENDPOINT',
+                  style: const TextStyle(color: CyberColors.textMuted, fontSize: 9, fontWeight: FontWeight.w800, letterSpacing: 1.2),
+                ),
                 const SizedBox(height: 2),
                 Text(endpoint, style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700)),
               ],

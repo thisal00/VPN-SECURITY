@@ -7,7 +7,10 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.service.quicksettings.TileService
+import android.content.ComponentName
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -60,12 +63,18 @@ import kotlin.math.sqrt
  */
 class MainActivity : FlutterActivity() {
 
+    companion object {
+        const val ACTION_TOGGLE_VPN = "com.warpshield.vpn.ACTION_TOGGLE_VPN"
+    }
+
     private val channelName = "com.warpshield.vpn/native"
     private val sensorEventChannelName = "com.warpshield.vpn/sensors"
     private val prefsName = "warp_shield_native_sec"
     private val keyScreenSecure = "flag_secure_enabled"
     private val reqAddWifi = 7712
     private var pendingWifiResult: MethodChannel.Result? = null
+    private var pendingTileToggle = false
+    private var nativeMethodChannel: MethodChannel? = null
     private val main = Handler(Looper.getMainLooper())
     private var clearClipboardRunnable: Runnable? = null
 
@@ -80,6 +89,20 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyScreenSecurity(isScreenSecurityEnabled())
+        if (intent?.action == ACTION_TOGGLE_VPN) {
+            pendingTileToggle = true
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == ACTION_TOGGLE_VPN) {
+            if (nativeMethodChannel != null) {
+                nativeMethodChannel?.invokeMethod("onTileToggle", null)
+            } else {
+                pendingTileToggle = true
+            }
+        }
     }
 
     override fun onResume() {
@@ -122,8 +145,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
-            .setMethodCallHandler { call, result -> handle(call, result) }
+        val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName)
+        ch.setMethodCallHandler { call, result -> handle(call, result) }
+        nativeMethodChannel = ch
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, sensorEventChannelName)
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -205,6 +229,23 @@ class MainActivity : FlutterActivity() {
                 "getCellInfo" -> getCellInfo(result)
                 "getWifiDetails" -> getWifiDetails(result)
                 "scanLanDevices" -> scanLanDevices(result)
+                "getLaunchableApps" -> getLaunchableApps(result)
+                "consumePendingTileToggle" -> {
+                    val v = pendingTileToggle
+                    pendingTileToggle = false
+                    result.success(v)
+                }
+                "refreshTile" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        try {
+                            TileService.requestListeningState(
+                                applicationContext,
+                                ComponentName(applicationContext, WarpTileService::class.java)
+                            )
+                        } catch (_: Throwable) {}
+                    }
+                    result.success(true)
+                }
                 "connectWifi" -> connectWifi(
                     call.argument<String>("ssid") ?: "",
                     call.argument<String>("password") ?: "",
@@ -242,6 +283,35 @@ class MainActivity : FlutterActivity() {
             }
         } catch (_: Throwable) {
             result.error("native_error", "Native operation failed", null)
+        }
+    }
+
+    private fun getLaunchableApps(result: MethodChannel.Result) {
+        Executors.newSingleThreadExecutor().execute {
+            try {
+                val pm = packageManager
+                val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.queryIntentActivities(launcherIntent, 0)
+                }
+                val seen = HashSet<String>()
+                val list = ArrayList<Map<String, Any>>()
+                for (ri in resolved) {
+                    val pkg = ri.activityInfo?.packageName ?: continue
+                    if (pkg == packageName || !seen.add(pkg)) continue
+                    val label = ri.loadLabel(pm)?.toString()?.trim().takeUnless { it.isNullOrEmpty() } ?: pkg
+                    val appFlags = ri.activityInfo?.applicationInfo?.flags ?: 0
+                    val isSystem = (appFlags and ApplicationInfo.FLAG_SYSTEM) != 0
+                    list.add(mapOf("packageName" to pkg, "label" to label, "isSystem" to isSystem))
+                }
+                list.sortBy { it["label"].toString().lowercase() }
+                main.post { result.success(list) }
+            } catch (_: Throwable) {
+                main.post { result.success(emptyList<Any>()) }
+            }
         }
     }
 

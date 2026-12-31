@@ -73,6 +73,57 @@ void main() {
       expect(quick, isNot(contains('PostUp')));
       expect(quick, isNot(contains('PreUp')));
     });
+
+    test('parses custom WireGuard .conf profiles and rejects incomplete configs', () {
+      const customConf = '''
+[Interface]
+PrivateKey = $validKey
+Address = 10.200.0.2/32, fd00:10::2/128
+DNS = 9.9.9.9, 149.112.112.112
+MTU = 1380
+
+[Peer]
+PublicKey = $validKey
+Endpoint = 203.0.113.10:51820
+AllowedIPs = 0.0.0.0/0, 192.168.10.0/24
+''';
+      final parsed = WarpConfig.parseWgQuick(customConf);
+      expect(parsed.isCustom, isTrue);
+      expect(parsed.isValid, isTrue);
+      expect(parsed.ipv4, '10.200.0.2');
+      expect(parsed.ipv6, 'fd00:10::2');
+      expect(parsed.endpoint, '203.0.113.10:51820');
+      expect(parsed.customDns, '9.9.9.9, 149.112.112.112');
+      expect(parsed.customAllowedIps, '0.0.0.0/0, 192.168.10.0/24');
+      expect(parsed.mtu, 1380);
+
+      final rendered = parsed.generateWgQuickConfig(includeV6: true);
+      expect(rendered, contains('MTU = 1380'));
+      expect(rendered, contains('DNS = 9.9.9.9, 149.112.112.112'));
+      expect(rendered, contains('AllowedIPs = 0.0.0.0/0, 192.168.10.0/24'));
+
+      expect(
+        () => WarpConfig.parseWgQuick('[Interface]\nPrivateKey = short'),
+        throwsFormatException,
+      );
+    });
+
+    test('generateWgQuickConfig emits sanitized ExcludedApplications list', () {
+      final cfg = WarpConfig.fromMap({
+        'private_key': validKey,
+        'peer_public_key': WarpConfig.warpPeerPublicKey,
+        'local_ipv4': '172.16.0.9',
+      });
+
+      final quick = cfg.generateWgQuickConfig(
+        excludedApps: ['com.bank.app', 'bad pkg;\nPostUp=evil', 'com.local.cast'],
+      );
+      expect(
+        quick,
+        contains('ExcludedApplications = com.bank.app, com.local.cast'),
+      );
+      expect(quick, isNot(contains('PostUp')));
+    });
   });
 
   group('WifiSecurityService', () {
